@@ -243,9 +243,29 @@ export class Accounts extends Context.Service<Accounts, { … }>()("app/Accounts
 | `db.transaction(effect)`  | runs effects in one transaction; statements and session saves both take part |
 | `AppDb.layer`             | the layer that provides the context, given a Postgres client                 |
 | `AppDb.model`             | the model without a connection, for migrations and shared expressions        |
+| `AppDb.on(client)`        | the context bound to a client known only at run time (see below)             |
 
 In tests, provide `AppDb.layer` over a different client layer (a test database or container);
 nothing else changes.
+
+### A client known at run time
+
+The layer binds the context to the client of the environment once. When the client is only known
+per request, such as a transaction that sets row-level security for the caller, bind the context
+to it where it is known. Effect SQL keys transactions by client, so a statement run on another
+client would run outside that transaction:
+
+```ts
+const handle = (client: SqlClient) =>
+  client.withTransaction(
+    Effect.gen(function* () {
+      yield* client`select set_config('app.user_id', ${userId}, true)`;
+      const db = AppDb.on(client); // also AppDb.model.on(client), or bindContext(AppDb.model, client)
+      yield* db.posts.where((p) => p.published).executeUpdate({ views: 0n });
+      // queries, writes, db.session() and db.transaction() all use `client`
+    }),
+  );
+```
 
 ### Migrations
 

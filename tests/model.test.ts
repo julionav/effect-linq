@@ -10,12 +10,14 @@ import { fromFileSystem } from "effect/sql/MigratorFileSystem";
 import { SqlClient } from "effect/sql/SqlClient";
 import { beforeAll, describe, expect, expectTypeOf, test } from "vite-plus/test";
 import {
+  bindContext,
   ConcurrencyError,
   LinqError,
   Migrations,
   type Query,
   quote,
   type RowIn,
+  Sql,
 } from "../src/index.ts";
 import { session } from "../src/session.ts";
 import { DATABASE_URL } from "./global-setup.ts";
@@ -476,6 +478,68 @@ describe("the context as a service", () => {
     );
     expect(names).toEqual([1, 2]);
     expect(AppDb.model.members.where(isAuthor).toSql().sql).toContain("EXISTS");
+  });
+
+  test("on(client): the context bound to a client known at run time", async () => {
+    // a client the application only has at run time (a request's transaction,
+    // with row-level security set on it), beside the environment's
+    const currentSetting = Sql.fn<[name: string], string>("current_setting", "string");
+    const program = Effect.scoped(
+      Effect.gen(function* () {
+        const services = yield* Layer.build(
+          PgClient.layer({ url: Redacted.make(DATABASE_URL), applicationName: "linq-bound" }),
+        );
+        const client = Context.get(services, SqlClient);
+        const bound = AppDb.on(client);
+        // the same as binding the model, or the context, explicitly
+        expect(bindContext(AppDb.model, client).members.client).toBe(client);
+        expect(AppDb.model.on(client).members.client).toBe(client);
+
+        // every statement runs on the bound client, not on the environment's
+        const name = yield* bound.members.select(() => currentSetting("application_name")).first();
+
+        // inside the client's transaction, statements and session saves take part
+        const failed = yield* Effect.exit(
+          client.withTransaction(
+            Effect.gen(function* () {
+              yield* bound.members.where((m) => m.id === 1).executeUpdate({ displayName: "Bound" });
+              const uow = bound.session();
+              const grace = yield* uow.first(bound.members.where((m) => m.id === 2));
+              grace.age = 88;
+              yield* uow.saveChanges();
+              expect(
+                yield* bound.members.count((m) => m.displayName === "Bound" || m.age === 88),
+              ).toBe(2);
+              return yield* Effect.fail("rollback" as const);
+            }),
+          ),
+        );
+        // and so does the bound context's own transaction
+        const failedToo = yield* Effect.exit(
+          bound.transaction(
+            Effect.gen(function* () {
+              yield* bound.members.where((m) => m.id === 1).executeUpdate({ displayName: "Bound" });
+              return yield* Effect.fail("rollback" as const);
+            }),
+          ),
+        );
+        const after = yield* bound.members.count((m) => m.displayName === "Bound" || m.age === 88);
+        return {
+          name,
+          failed: Exit.isFailure(failed),
+          failedToo: Exit.isFailure(failedToo),
+          after,
+        };
+      }),
+    );
+    // a bound context needs no client from the environment
+    expectTypeOf<Effect.Services<typeof program>>().toEqualTypeOf<never>();
+    expect(await Effect.runPromise(program)).toEqual({
+      name: "linq-bound",
+      failed: true,
+      failedToo: true,
+      after: 0,
+    });
   });
 
   test("the layer can be replaced, as any other", async () => {

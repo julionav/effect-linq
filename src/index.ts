@@ -30,6 +30,7 @@ export {
 } from "./session.ts";
 export * as Migrations from "./migrations.ts";
 export {
+  bindContext,
   type BoundContext,
   type ContextModel,
   type ContextService,
