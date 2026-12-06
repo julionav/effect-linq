@@ -4,7 +4,7 @@ import { Effect, Layer, Redacted, Schema } from "effect";
 import { Model } from "effect/schema";
 import { SqlClient } from "effect/sql/SqlClient";
 import { beforeAll, describe, expect, expectTypeOf, test } from "vite-plus/test";
-import { DbContext, entity, LinqError } from "../src/index.ts";
+import { DbContext, entity, LinqError, Sql } from "../src/index.ts";
 import { DATABASE_URL } from "./global-setup.ts";
 
 class Account extends Model.Class<Account>("Account")({
@@ -415,5 +415,68 @@ describe("writing JSON values", () => {
     );
     expect(rows).toEqual([{ data: { merged: ["x"] }, blob: "s" }]);
     expect(await types(2)).toEqual([["object", "string", null]]);
+  });
+});
+
+describe("containment and keys", () => {
+  test("Sql.jsonContains is @>", async () => {
+    const query = accounts
+      .where((a) => Sql.jsonContains(a.settings, { plan: "pro", owner: { tags: ["admin"] } }))
+      .select((a) => a.id);
+    expect(query.toSql()).toEqual({
+      sql: `SELECT "t0"."id" AS "c0" FROM "j_accounts" AS "t0" WHERE (("t0"."settings")::jsonb @> $1::jsonb)`,
+      params: [`{"plan":"pro","owner":{"tags":["admin"]}}`],
+    });
+    expect(await run(query.toArray())).toEqual([1]);
+    // on a path, on a nullable column, on a json (not jsonb) column, and negated
+    const pro = "pro";
+    expect(
+      await run(
+        accounts
+          .where(
+            (a) =>
+              Sql.jsonContains(a.settings.items, [{ sku: "c" }]) ||
+              Sql.jsonContains(a.extra, { region: "eu" }),
+          )
+          .orderBy((a) => a.id)
+          .select((a) => a.id)
+          .toArray(),
+      ),
+    ).toEqual([1, 3]);
+    expect(
+      await run(
+        accounts
+          .where((a) => !Sql.jsonContains(a.extra, { score: 42 }) && a.settings.plan === pro)
+          .select((a) => a.id)
+          .toArray(),
+      ),
+    ).toEqual([3]);
+    expect(
+      await run(
+        accounts
+          .where((a) => Sql.jsonContains(a.legacy, { code: "L3" }))
+          .select((a) => a.id)
+          .toArray(),
+      ),
+    ).toEqual([3]);
+  });
+
+  test("Sql.jsonHasKey is ?", async () => {
+    const key = "nick";
+    const query = accounts.where((a) => Sql.jsonHasKey(a.settings, key)).select((a) => a.id);
+    expect(query.toSql()).toEqual({
+      sql: `SELECT "t0"."id" AS "c0" FROM "j_accounts" AS "t0" WHERE (("t0"."settings")::jsonb ? $1::text)`,
+      params: ["nick"],
+    });
+    expect(await run(query.toArray())).toEqual([1]);
+    expect(
+      await run(
+        accounts
+          .where((a) => Sql.jsonHasKey(a.extra, "score") && !Sql.jsonHasKey(a.extra, "beta"))
+          .select((a) => a.id)
+          .toArray(),
+      ),
+    ).toEqual([3]);
+    expect(() => accounts.where((a) => Sql.jsonHasKey(a.id, "x")).toSql()).toThrow(LinqError);
   });
 });

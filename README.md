@@ -403,7 +403,7 @@ const claimed =
   and array columns (`p.tags.includes("x")`, `p.tags.length`).
 - JSON columns: `a.settings.owner.name`, `a.settings.items[0].sku`, `a.settings.items.length`.
   See [JSON columns](#json-columns).
-- `Sql.like`, `Sql.ilike`, `Sql.now()`, and `Sql.fn("name")` to declare any SQL function.
+- `Sql.like`, `Sql.ilike`, `Sql.jsonContains` (`@>`), `Sql.jsonHasKey` (`?`), `Sql.now()`, and `Sql.fn("name")` to declare any SQL function.
 - Anything that does not depend on the row is ordinary JavaScript, evaluated when the query runs
   and bound as a parameter. Conditions on such values fold away, so optional filters cost nothing:
 
@@ -444,6 +444,9 @@ db.accounts
   accepted and the value is read as what it is compared with: `a.extra.region === "eu"` compares
   text, `a.extra.score > 40` a number.
 - A path the schema does not have is an error when the query is built.
+- `Sql.jsonContains(a.settings, { plan: "pro" })` is `@>` (the value is bound as `jsonb`), and
+  `Sql.jsonHasKey(a.extra, "region")` is `?`. Both take a column or a path, `json` or `jsonb`, and
+  a `jsonb` column with a GIN index is searched by it.
 
 Written values (`insert`, `executeUpdate`, upserts) are bound as JSON (`$1::jsonb`) whenever the
 column holds JSON: a struct, an array of objects, `Schema.Json`, or `Schema.Unknown` on a column
@@ -829,8 +832,8 @@ Known gaps, roughly in the order they would matter:
 - **`include` is one level**, by name. For filtered or nested loading, use `select`.
 - **`groupBy` must be followed by `select`**; groups cannot be materialized as arrays.
 - **JSON paths read what is stored.** A schema that transforms values inside a JSON column (a
-  date kept as a string) is not applied to a value selected by path. There are no containment
-  (`@>`) or key-existence operators, no `some`/`includes` over a JSON array, and an update
+  date kept as a string) is not applied to a value selected by path. There is no `some`/`includes`
+  over a JSON array (`Sql.jsonContains(a.items, [{ sku }])` covers many uses), and an update
   cannot set one key or build JSON from other columns.
 - **No streaming**, no compiled-query cache (translation is cheap, but it is done every time).
 - Without `strict`, an unsupported construct is a build warning plus an error when the lambda is

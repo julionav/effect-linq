@@ -3,7 +3,7 @@
  * `db.users.where(u => Sql.ilike(u.name, "a%"))`.
  */
 import { LinqError } from "./errors.ts";
-import { join } from "./sql.ts";
+import { type Frag, join, Param } from "./sql.ts";
 import type { JsType } from "./table.ts";
 import { Deferred, type FnImpl, SqlFnSymbol } from "./translate.ts";
 
@@ -76,3 +76,57 @@ export const fn = <Args extends ReadonlyArray<unknown>, R>(
     };
   });
 };
+
+/** The left side of a JSON operator: a json or jsonb value, as jsonb. */
+const asJsonb = (t: Parameters<FnImpl>[0], arg: Parameters<FnImpl>[1][number]) => {
+  const value = t.scalar(arg);
+  if (value.type !== "json" && value.type !== "unknown") {
+    throw new LinqError("Sql.jsonContains and Sql.jsonHasKey apply to a json or jsonb value");
+  }
+  return value;
+};
+
+/**
+ * `json @> value`: the JSON value contains `value` (Postgres' containment:
+ * every key and element of `value` is in it). A jsonb column with a GIN index
+ * is searched by the index.
+ *
+ * ```ts
+ * db.accounts.where((a) => Sql.jsonContains(a.settings, { plan: "pro", owner: { name: "Ada" } }))
+ * ```
+ */
+export const jsonContains = define<(json: unknown, value: unknown) => boolean>((t, args) => {
+  const json = asJsonb(t, args[0]!);
+  const other = args[1]!;
+  const value: Frag =
+    other.k === "const"
+      ? new Param(JSON.stringify(other.value), "jsonb")
+      : ["(", t.scalar(other).sql, ")::jsonb"];
+  return {
+    k: "scalar",
+    sql: ["((", json.sql, ")::jsonb @> ", value, ")"],
+    type: "boolean",
+    nullable: json.nullable,
+    pred: true,
+  };
+});
+
+/**
+ * `json ? key`: the JSON object has the key (or the JSON array has the string
+ * as an element), at the top level.
+ *
+ * ```ts
+ * db.accounts.where((a) => Sql.jsonHasKey(a.extra, "region"))
+ * ```
+ */
+export const jsonHasKey = define<(json: unknown, key: string) => boolean>((t, args) => {
+  const json = asJsonb(t, args[0]!);
+  const key = t.scalar(args[1]!);
+  return {
+    k: "scalar",
+    sql: ["((", json.sql, ")::jsonb ? ", key.sql, ")"],
+    type: "boolean",
+    nullable: json.nullable || key.nullable,
+    pred: true,
+  };
+});
