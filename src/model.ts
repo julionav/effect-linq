@@ -401,8 +401,12 @@ export const dbContext = <const Es extends Entities>(
         generated.push(field);
       if (p?.concurrencyToken) version = field;
     }
+    const json = Object.keys(fields).filter((field) =>
+      /^jsonb?$/i.test(property(field)?.type?.trim() ?? ""),
+    );
     const base = make(name, model, {
       schema: state.schema ?? options.schema,
+      json: json as never,
       columns: columnNames,
       primaryKey: state.key as never,
       defaults: generated as never,

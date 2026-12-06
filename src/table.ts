@@ -176,6 +176,11 @@ export interface TableOptions<F, D extends keyof F = never> {
   /** Postgres schema; defaults to the search path. */
   readonly schema?: string;
   /**
+   * Columns stored as `json` or `jsonb` whose schema does not say so
+   * (`Schema.Unknown`): their values are written as JSON.
+   */
+  readonly json?: ReadonlyArray<keyof F & string>;
+  /**
    * Column names: a function of the property name, or a record of overrides.
    * Defaults to the property name. See {@link snakeCase}.
    */
@@ -186,6 +191,12 @@ export interface TableOptions<F, D extends keyof F = never> {
 
 export const snakeCase = (key: string): string =>
   key.replace(/[A-Z]/g, (letter, index: number) => (index === 0 ? "" : "_") + letter.toLowerCase());
+
+/** `Schema.Json` and `Schema.MutableJson`: any JSON value. */
+export const isJsonSchema = (ast: any): boolean => {
+  const id: unknown = ast?._tag === "Declaration" ? ast.annotations?.representation?.id : undefined;
+  return id === "effect/schema/Json" || id === "effect/schema/MutableJson";
+};
 
 export const classify = (ast: any): JsType => {
   switch (ast._tag) {
@@ -219,6 +230,7 @@ export const classify = (ast: any): JsType => {
     case "Declaration": {
       const id: unknown = ast.annotations?.representation?.id;
       if (typeof id !== "string") return "unknown";
+      if (isJsonSchema(ast)) return "json";
       if (id.endsWith("/Date") || id.includes("DateTime")) return "date";
       if (id.endsWith("/Uint8Array")) return "bytes";
       return "unknown";
@@ -259,15 +271,27 @@ const elementOf = (ast: any): JsType | undefined => {
   return classify(ast.rest[0]);
 };
 
-const makeColumn = (key: string, name: string, schema: Schema.Top, hasDefault: boolean): Column => {
+const makeColumn = (
+  key: string,
+  name: string,
+  schema: Schema.Top,
+  hasDefault: boolean,
+  json: boolean,
+): Column => {
   const encoded = Schema.toEncoded(schema as any) as Schema.Top;
   const transforms = encoded.ast !== schema.ast;
+  const type = classify((Schema.toType(schema as any) as Schema.Top).ast);
+  const wire = classify(encoded.ast);
+  // A json or jsonb column whose schema does not say JSON (`Schema.Unknown`)
+  // still stores JSON. One that encodes to text (`Model.JsonFromString`) is
+  // left alone: the text is the JSON, and Postgres parses it.
+  const stored = json && wire === "unknown";
   return {
     key,
     name,
     schema,
-    type: classify((Schema.toType(schema as any) as Schema.Top).ast),
-    wire: classify(encoded.ast),
+    type: stored && type === "unknown" ? "json" : type,
+    wire: stored ? "json" : wire,
     element: elementOf(encoded.ast),
     nullable: Schema.is(encoded as any)(null),
     hasDefault,
@@ -296,6 +320,7 @@ export const make = <const Name extends string, F extends Fields, const D extend
       : (fields as F);
   const naming = options.columns;
   const defaults = new Set<PropertyKey>(options.defaults ?? []);
+  const json = new Set<PropertyKey>(options.json ?? []);
   for (const key of defaults) {
     if (!(key in resolved)) return fail(`Table "${name}": default "${String(key)}" is not a field`);
   }
@@ -307,7 +332,7 @@ export const make = <const Name extends string, F extends Fields, const D extend
       return fail(`Table "${name}": field "${key}" is not a Schema`);
     }
     const columnName = typeof naming === "function" ? naming(key) : ((naming as any)?.[key] ?? key);
-    columns[key] = makeColumn(key, columnName, schema, defaults.has(key));
+    columns[key] = makeColumn(key, columnName, schema, defaults.has(key), json.has(key));
   }
   const keys =
     options.primaryKey === undefined

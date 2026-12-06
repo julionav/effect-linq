@@ -22,12 +22,28 @@ class Account extends Model.Class<Account>("Account")({
   legacy: Schema.Struct({ code: Schema.String }),
 }) {}
 
+// columns whose schema says any JSON (`Schema.Json`), or nothing (`Schema.Unknown`)
+class Doc extends Model.Class<Doc>("Doc")({
+  id: Schema.Number,
+  data: Schema.Json,
+  blob: Schema.NullOr(Schema.Unknown),
+  note: Schema.NullOr(Schema.Unknown),
+  at: Schema.Number,
+}) {}
+
 class JsonDb extends DbContext.Service<JsonDb>()("test/JsonDb", {
   accounts: entity(Account, (e) =>
     e
       .toTable("j_accounts")
       .hasKey("id")
       .property("legacy", (p) => p.hasColumnType("json")),
+  ),
+  docs: entity(Doc, (e) =>
+    e
+      .toTable("j_docs")
+      .hasKey("id")
+      .property("blob", (p) => p.hasColumnType("jsonb"))
+      .property("note", (p) => p.hasColumnType("json")),
   ),
 }) {}
 
@@ -52,7 +68,10 @@ beforeAll(async () => {
   await run(
     Effect.gen(function* () {
       const sql = yield* SqlClient;
-      yield* sql.unsafe(`drop table if exists j_accounts`);
+      yield* sql.unsafe(`drop table if exists j_accounts, j_docs`);
+      yield* sql.unsafe(
+        `create table j_docs (id int primary key, data jsonb not null, blob jsonb, note json, at int not null default 0)`,
+      );
       yield* sql.unsafe(
         `create table j_accounts (id int primary key, settings jsonb not null, extra jsonb, legacy json not null)`,
       );
@@ -293,5 +312,108 @@ describe("JSON paths", () => {
     expect(() => accounts.select((a) => (a.id as unknown as { x: number }).x).toSql()).toThrow(
       /cannot be translated/,
     );
+  });
+});
+
+describe("writing JSON values", () => {
+  const docs = JsonDb.model.docs;
+  const types = (id: number) =>
+    run(
+      SqlClient.use(
+        (sql) =>
+          sql.unsafe(
+            `select jsonb_typeof(data), jsonb_typeof(blob), json_typeof(note) from j_docs where id = $1`,
+            [id],
+          ).values,
+      ),
+    );
+
+  test("Schema.Json and Schema.Unknown on json and jsonb columns are written as JSON", async () => {
+    const nested = { a: { b: [1, { c: "it's" }] }, d: null, e: true };
+    const insert = docs.insert({
+      id: 1,
+      data: nested,
+      blob: [1, "two", { three: 3 }],
+      note: { n: 1 },
+      at: 1,
+    });
+    expect(insert.toSql()).toEqual({
+      sql:
+        `INSERT INTO "j_docs" AS "t0" ("id", "data", "blob", "note", "at") ` +
+        `VALUES ($1, $2::jsonb, $3::jsonb, $4::jsonb, $5)`,
+      params: [1, JSON.stringify(nested), `[1,"two",{"three":3}]`, `{"n":1}`, 1],
+    });
+    const row = await use((db) =>
+      db.docs
+        .insert({ id: 1, data: nested, blob: [1, "two", { three: 3 }], note: { n: 1 }, at: 1 })
+        .returning(),
+    );
+    expect(row).toMatchObject({ data: nested, blob: [1, "two", { three: 3 }], note: { n: 1 } });
+    expect(await types(1)).toEqual([["object", "array", "object"]]);
+    // a path into a Schema.Json column is untyped, like Schema.Unknown in a record
+    expect(
+      await use((db) =>
+        db.docs
+          .where((d) => (d.data as any).a.b[1].c === "it's")
+          .select((d) => d.id)
+          .toArray(),
+      ),
+    ).toEqual([1]);
+  });
+
+  test("a string is a JSON string, not JSON text to parse", async () => {
+    const text = `{"looks":"like an object"}`;
+    const row = await use((db) =>
+      db.docs.insert({ id: 2, data: text, blob: "plain", note: text, at: 1 }).returning(),
+    );
+    expect(row).toMatchObject({ data: text, blob: "plain", note: text });
+    expect(await types(2)).toEqual([["string", "string", "string"]]);
+  });
+
+  test("executeUpdate with object values", async () => {
+    const update = docs
+      .where((d) => d.id === 1)
+      .executeUpdate({ data: { x: [1, 2] }, blob: { y: { z: null } }, note: "n" });
+    expect(update.toSql()).toEqual({
+      sql:
+        `UPDATE "j_docs" AS "t0" SET "data" = $1::jsonb, "blob" = $2::jsonb, "note" = $3::jsonb ` +
+        `WHERE ("t0"."id" = 1)`,
+      params: [`{"x":[1,2]}`, `{"y":{"z":null}}`, `"n"`],
+    });
+    expect(
+      await use((db) =>
+        db.docs
+          .where((d) => d.id === 1)
+          .executeUpdate({ data: { x: [1, 2] }, blob: { y: { z: null } }, note: "n" })
+          .returning((d) => ({ data: d.data, blob: d.blob, note: d.note })),
+      ),
+    ).toEqual([{ data: { x: [1, 2] }, blob: { y: { z: null } }, note: "n" }]);
+    expect(await types(1)).toEqual([["object", "object", "string"]]);
+  });
+
+  test("upserts", async () => {
+    // without values: the existing row takes the inserted ones
+    const replaced = await use((db) =>
+      db.docs
+        .insert({ id: 2, data: [{ k: 1 }], blob: { b: [true] }, note: null, at: 2 })
+        .onConflictDoUpdate("id")
+        .returning((d) => ({ data: d.data, blob: d.blob, note: d.note })),
+    );
+    expect(replaced).toEqual([{ data: [{ k: 1 }], blob: { b: [true] }, note: null }]);
+    // with values
+    const upsert = docs
+      .insert({ id: 2, data: 1, blob: null, note: null, at: 3 })
+      .onConflictDoUpdate("id", { data: { merged: ["x"] }, blob: "s" });
+    expect(upsert.toSql().sql).toContain(
+      `ON CONFLICT ("id") DO UPDATE SET "data" = $4::jsonb, "blob" = $5::jsonb`,
+    );
+    const rows = await use((db) =>
+      db.docs
+        .insert({ id: 2, data: 1, blob: null, note: null, at: 3 })
+        .onConflictDoUpdate("id", { data: { merged: ["x"] }, blob: "s" })
+        .returning((d) => ({ data: d.data, blob: d.blob })),
+    );
+    expect(rows).toEqual([{ data: { merged: ["x"] }, blob: "s" }]);
+    expect(await types(2)).toEqual([["object", "string", null]]);
   });
 });

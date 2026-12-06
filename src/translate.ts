@@ -8,7 +8,14 @@
 import { LinqError, fail } from "./errors.ts";
 import { type Node, type Pattern, type Quote, QuoteSymbol } from "./ir.ts";
 import { and, compileFrag, type Frag, ident, join, Param } from "./sql.ts";
-import { type AnyTable, classify, type Column, type JsType, storedAst } from "./table.ts";
+import {
+  type AnyTable,
+  classify,
+  type Column,
+  isJsonSchema,
+  type JsType,
+  storedAst,
+} from "./table.ts";
 
 // ------------------------------------------------------------------- model
 
@@ -1259,6 +1266,12 @@ export class Translator {
         if (index === undefined) return fail(`"${name}" is not an index of a JSON array`);
         child = node.elements[index] ?? node.rest[0];
         if (child === undefined) return fail(`index ${name} is out of range of the JSON array`);
+        break;
+      case "Declaration":
+        if (!isJsonSchema(node)) {
+          return fail(`property "${name}" of a JSON ${node._tag} cannot be translated to SQL`);
+        }
+        child = UNTYPED;
         break;
       case "Unknown":
       case "Any":

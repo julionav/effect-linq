@@ -394,6 +394,12 @@ db.accounts
   text, `a.extra.score > 40` a number.
 - A path the schema does not have is an error when the query is built.
 
+Written values (`insert`, `executeUpdate`, upserts) are bound as JSON (`$1::jsonb`) whenever the
+column holds JSON: a struct, an array of objects, `Schema.Json`, or `Schema.Unknown` on a column
+configured with `hasColumnType("jsonb")` (or `"json"`). Objects, arrays, numbers and booleans are
+stored as such, and a string is stored as a JSON string, never parsed as JSON text. A path into a
+`Schema.Json` column is untyped, as for `Schema.Unknown`.
+
 ## Writes
 
 Each write is one SQL statement, run when its Effect is. Rows that were read are plain values:
