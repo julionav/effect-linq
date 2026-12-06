@@ -461,6 +461,7 @@ const claimed =
 - JSON columns: `a.settings.owner.name`, `a.settings.items[0].sku`, `a.settings.items.length`.
   See [JSON columns](#json-columns).
 - `Sql.like`, `Sql.ilike`, `Sql.jsonContains` (`@>`), `Sql.jsonHasKey` (`?`), `Sql.now()`, and `Sql.fn("name")` to declare any SQL function.
+- Other queries, as subqueries (see below).
 - Anything that does not depend on the row is ordinary JavaScript, evaluated when the query runs
   and bound as a parameter. Conditions on such values fold away, so optional filters cost nothing:
 
@@ -468,6 +469,40 @@ const claimed =
 db.users.where((u) => filter.name === undefined || u.name === filter.name);
 // no WHERE clause at all when filter.name is undefined
 ```
+
+Two kinds of value are SQL even where they do not depend on the row: queries and SQL
+functions. The operators around them (`!`, `&&`, `??`, `* 1000`, `<`, …) are then SQL too,
+whether the value is written inline, kept in a variable or returned by a helper:
+
+```ts
+const others = db.bindings.asMany();
+db.bindings.where(
+  (b) =>
+    b.id === id &&
+    !db.bindings.any((o) => o.orgId === org && o.sessionId === sid) && // NOT EXISTS (…)
+    others.some((o) => o.sessionId === b.sessionId && o.id !== b.id) && // correlated EXISTS
+    others.count() < 10, // (SELECT count(*) …) < 10
+);
+
+const datePart = Sql.fn<[part: string, at: Date], number>("date_part", "number");
+const clockTimestamp = Sql.fn<[], Date>("clock_timestamp", "date");
+const dbMillis = () => datePart("epoch", clockTimestamp()) * 1000;
+db.workers.where((w) => w.heartbeatAt < dbMillis() - stale);
+// WHERE "heartbeat_at" < ((date_part($1::text, clock_timestamp()) * 1000) - $2)
+```
+
+- **A query** (`db.x`, any `Query`, `asMany()`) is a collection: `any`, `some`, `all`, `every`,
+  `count`, `length`, `sum`, `min`, `max`, `average`, `includes` (`IN (…)`, on a query of one
+  column) and `first()` (a scalar subquery, or a row) translate as they do on a relation. A
+  predicate may use the outer row, which makes the subquery correlated. Query filters apply,
+  with the parameters of the enclosing statement's context.
+- **A SQL function** (`Sql.now()`, a `Sql.fn`) called with plain values is SQL, and so is
+  everything computed from it in the lambda. A module-level helper of the same file (`dbMillis`
+  above) is expanded rather than called; a helper from another file must be a `quote`.
+- **What has no SQL meaning is an error**, never a folded value: an Effect other than a query's
+  terminal operator (`firstOption()`), a query used as a condition (`!db.x` rather than
+  `!db.x.any()`), and a SQL function's result computed in JavaScript (`dbMillis()` outside a
+  lambda throws instead of giving `NaN`).
 
 ### JSON columns
 
@@ -550,8 +585,12 @@ yield *
   instead (the deleted rows, for a delete), and `.returning((row) => …)` a projection of them,
   which may include collections (`row.posts.count()`). `.toSql()` shows the statement.
 - **Values** are validated and encoded by the column's schema, and are always bind parameters. A
-  value that does not match is a `SchemaError` failure before any SQL runs. `Sql.now()` and other
-  SQL functions can be used as values.
+  value that does not match is a `SchemaError` failure before any SQL runs.
+- **SQL expressions as values:** `Sql.now()`, a `Sql.fn` call, or `Sql.expr(() => …)` for an
+  expression around them (`Sql.expr(() => dbMillis())`), can be given to `insert` and to the
+  object of `executeUpdate`. They are written as SQL, and the column's schema does not validate
+  them (the database computes them); the other values of the row are validated as usual. In an
+  `executeUpdate` lambda no wrapper is needed: `executeUpdate(() => ({ heartbeatAt: dbMillis() }))`.
 - **`executeUpdate`** takes a plain object, or a lambda over the row for values computed in the
   database (`u.balance + amount`, relations, subqueries). `undefined` leaves a column alone;
   `null` sets it to NULL. (`cond ? value : undefined` is an expression, and its `undefined` is
@@ -691,7 +730,9 @@ extra arguments are bind parameters. The expression also remains the ordinary fu
 so it can be called in unit tests (its parameter type is the query's row, relations included).
 
 Inside one file, `quote` is optional: a module-level `const helper = (row) => …` that a query
-refers to by name is picked up by the build step. Across files it is required, because the build
+refers to by name is picked up by the build step. A helper that takes no row
+(`const dbMillis = () => datePart("epoch", clockTimestamp()) * 1000`) is expanded the same way,
+so the SQL functions and queries in it stay SQL. Across files it is required, because the build
 step sees one file at a time; a helper that was missed is reported when the query is built.
 
 **Query functions** take a query and return one. They are plain TypeScript and compose with
@@ -759,6 +800,10 @@ Run `vp test` (needs Postgres, see below). 364 tests:
 - **Change tracking** (`tests/session.test.ts`): detection for every column type including
   in-place changes, the identity map, batching (statement counts are asserted), failed saves
   that leave nothing behind, version conflicts under concurrency, and 25,000-row change sets.
+- **Values that do not depend on the row** (`tests/lambda-sql.test.ts`): queries named inside a
+  lambda (inline, in a variable, `asMany()`) as `EXISTS`, `NOT EXISTS`, scalar and `IN`
+  subqueries under query filters, and SQL functions in arithmetic, `??` and comparisons, in
+  conditions, `insert` and `executeUpdate`, pinned and run.
 - **Sharing** (`tests/sharing.test.ts`, `tests/shared/queries.ts`): expressions and query
   functions imported from another file, same-file helpers, and what the build step picks up.
 - **Build** (`tests/e2e.test.ts`): the package is built with `vp pack`, an example app is built

@@ -3,9 +3,10 @@
  * `db.users.where(u => Sql.ilike(u.name, "a%"))`.
  */
 import { LinqError } from "./errors.ts";
+import { type Quote, QuoteSymbol } from "./ir.ts";
 import { type Frag, join, Param } from "./sql.ts";
 import type { JsType } from "./table.ts";
-import { Deferred, type FnImpl, SqlFnSymbol } from "./translate.ts";
+import { callable, Deferred, type FnImpl, SqlFnSymbol } from "./translate.ts";
 
 const define = <F extends (...args: Array<any>) => unknown>(impl: FnImpl): F => {
   // Called directly (all arguments are plain values), the function defers to
@@ -130,3 +131,32 @@ export const jsonHasKey = define<(json: unknown, key: string) => boolean>((t, ar
     pred: true,
   };
 });
+
+/**
+ * A SQL expression where a plain value is expected: an `insert` value, an
+ * `executeUpdate` object value, or a value captured by a query lambda. The
+ * lambda takes no row; it is translated like the body of a query lambda, so
+ * arithmetic, `??` and comparisons around SQL functions are SQL:
+ *
+ * ```ts
+ * const datePart = Sql.fn<[part: string, at: Date], number>("date_part", "number")
+ * const clockTimestamp = Sql.fn<[], Date>("clock_timestamp", "date")
+ * const dbMillis = () => datePart("epoch", clockTimestamp()) * 1000
+ *
+ * db.workers.insert({ id, heartbeatAt: Sql.expr(() => dbMillis()) })
+ * // INSERT … VALUES ($1, (date_part($2, clock_timestamp()) * 1000))
+ * ```
+ *
+ * The column's schema does not validate the value: the database computes it.
+ */
+export const expr = <A>(fn: () => A): A => {
+  const quote =
+    typeof fn === "function" ? ((fn as any)[QuoteSymbol] as Quote | undefined) : undefined;
+  if (quote === undefined) {
+    throw new LinqError(
+      "The function passed to Sql.expr() was not compiled to an expression tree. Add the " +
+        "effect-linq plugin to your build, and pass the lambda inline: Sql.expr(() => …)",
+    );
+  }
+  return new Deferred((t) => t.apply(callable(quote), []), []) as never;
+};

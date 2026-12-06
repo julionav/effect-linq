@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.4.1
+
+Two fixes of values inside a lambda that do not depend on the row. Both were computed in
+JavaScript and folded into the statement without an error.
+
+- **A query named inside a lambda is a subquery.** `!db.x.any((o) => …)` was `!<Effect>`, so the
+  condition folded to `FALSE`; `others.some(…)` on an `asMany()` query threw
+  `others.some is not a function`. The operators around a value that does not depend on the row
+  (`!`, `&&`, `||`, `??`, `?:`, comparisons, arithmetic), collection methods (`some`, `every`,
+  `filter`, `map`, `flatMap`, `includes`, `contains`, `length`) and calls of the file's
+  module-level helpers are now lowered by the build step, and the translator computes them in
+  JavaScript only when their operands are plain values. A query there is `EXISTS`, a scalar
+  subquery or `IN (…)`, correlated when its predicate uses the outer row, read with the query
+  filters and parameters of the enclosing statement's context.
+- **SQL functions in such expressions are SQL.** `datePart("epoch", clockTimestamp()) * 1000`
+  (two `Sql.fn`s) was bound as `NaN`. It is now SQL, as are `??` and comparisons around it,
+  including inside a module-level helper (`const dbMillis = () => … * 1000`).
+- **SQL expressions as write values:** `Sql.expr(() => …)`, and a SQL function's result, are
+  accepted by `insert` (the model no longer rejects them; the other fields are still validated)
+  and by `executeUpdate` objects, and written as SQL.
+- **Errors instead of folded values:** an Effect that is not a query's terminal operator
+  (`firstOption()`), a query used as a condition, and a SQL function's result used in JavaScript
+  arithmetic (`Sql.now() * 1000` outside a lambda) are `LinqError`s.
+
+The build step now also quotes the lambda of `Sql.expr` (`.expr(…)`).
+
 ## 0.4.0
 
 - **Query filters:** `entity(Pin, (e) => e.hasQueryFilter("org", (p, { org }) => p.orgId === org))`

@@ -31,7 +31,10 @@ const recorder = (): any => {
                     calls.push({
                       method,
                       ast: quote.ast,
-                      captures: quote.captures.map((thunk: () => unknown) => thunk()),
+                      // a thunk with a parameter is a method call, given its receiver later
+                      captures: quote.captures.map((thunk: () => unknown) =>
+                        thunk.length === 0 ? thunk() : thunk,
+                      ),
                     });
                   }
                 }
@@ -86,13 +89,19 @@ describe("compiler", () => {
     });
     expect(q.calls).toHaveLength(1);
     const [{ ast, captures }] = q.calls;
-    expect(captures).toEqual([19]);
+    expect(captures).toEqual([18]);
     expect(ast.loc).toBe("src/file.js:1:37");
     expect(ast.p).toEqual(["u"]);
     expect(ast.b).toEqual({
       t: "b",
       op: "&&",
-      l: { t: "b", op: ">=", l: { t: "m", o: { t: "p", n: "u" }, n: "age" }, r: { t: "c", i: 0 } },
+      l: {
+        t: "b",
+        op: ">=",
+        l: { t: "m", o: { t: "p", n: "u" }, n: "age" },
+        // the operator is lowered, its operands captured: the translator folds it
+        r: { t: "b", op: "+", l: { t: "c", i: 0 }, r: { t: "l", v: 1 } },
+      },
       r: {
         t: "b",
         op: "!==",
@@ -102,14 +111,42 @@ describe("compiler", () => {
     });
   });
 
-  test("captures the largest subexpressions that do not depend on the row", () => {
+  test("captures the operands that do not depend on the row", () => {
     const q = recorder();
     evaluate(
       `const out = q.where((u) => ids.map((u) => u * 2).includes(u.id) || helper(1, 2) === u.x || u.y === obj.a.b)`,
       { q, ids: [1, 2], helper: (a: number, b: number) => a + b, obj: { a: { b: "deep" } } },
     );
-    // `u` inside ids.map(u => ...) shadows the parameter, so the whole call is a capture
-    expect(q.calls[0].captures).toEqual([[2, 4], 3, "deep"]);
+    // `u` inside ids.map(u => ...) shadows the parameter: the receiver is captured, and the
+    // call is kept both as a tree (for a query) and as JavaScript given the receiver
+    const [ids, map, ...rest] = q.calls[0].captures;
+    expect(ids).toEqual([1, 2]);
+    expect(map([3])).toEqual([6]);
+    expect(rest).toEqual([3, "deep"]);
+    const body = q.calls[0].ast.b;
+    expect(body.l.l.o).toMatchObject({ t: "call", n: "map", o: { t: "c", i: 0 }, j: 1 });
+  });
+
+  test("lowers operators, collection methods and helper calls that do not depend on the row", () => {
+    const q = recorder();
+    evaluate(
+      `const stamp = () => now() * 1000;
+       const out = q.where((u) => u.id === id && !other.any((o) => o.x === id) && u.at < stamp() - 5 && others.some((o) => o.y === id))`,
+      { q, id: 7, other: q, now: () => 1, others: [] },
+    );
+    const where = q.calls.find((call: any) => call.method === "where");
+    const [, notAny, older, some] = [
+      where.ast.b.l.l.l,
+      where.ast.b.l.l.r,
+      where.ast.b.l.r,
+      where.ast.b.r,
+    ];
+    // `!` around a value that may be a query's terminal operator
+    expect(notAny).toMatchObject({ t: "u", op: "!", a: { t: "c" } });
+    // a module-level helper is expanded, not called
+    expect(older.r).toMatchObject({ t: "b", op: "-", l: { t: "fn", n: "stamp", a: [] } });
+    // a collection method on a value that may be a query
+    expect(some).toMatchObject({ t: "call", n: "some", a: [{ t: "fnx", p: ["o"] }] });
   });
 
   test("captures are evaluated lazily, one by one", () => {
