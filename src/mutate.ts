@@ -294,6 +294,7 @@ const isDirect = ({ select, row }: Scope): boolean =>
   select.groupBy === null &&
   select.limit === null &&
   select.offset === null &&
+  select.lock === null &&
   !select.distinct;
 
 const guard = (select: Select, options: WriteOptions | undefined, operator: string): void => {

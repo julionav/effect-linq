@@ -482,6 +482,42 @@ export class Query<T, W = never, Env = SqlClient> implements QuerySource, Operat
     return this.with<T>({ k: "distinct" }) as this;
   }
 
+  /**
+   * Locks the rows the query reads, until the transaction ends: `FOR UPDATE`,
+   * or the `strength` given, with `SKIP LOCKED` or `NOWAIT`. Only the rows of
+   * the query's table are locked, not those of relations it follows. Run it in
+   * a transaction (outside one, the lock ends with the statement).
+   *
+   * As the target of `executeUpdate` or `executeDelete`, the lock is taken in
+   * the subquery that chooses the rows, which makes a queue:
+   *
+   * ```ts
+   * db.jobs
+   *   .where((j) => j.claimedBy === null)
+   *   .orderBy((j) => j.seq)
+   *   .take(10)
+   *   .forUpdate({ skipLocked: true })
+   *   .executeUpdate({ claimedBy: worker })
+   *   .returning()
+   * ```
+   */
+  forUpdate(options?: LockOptions): this {
+    if (options?.skipLocked && options.noWait) {
+      throw new LinqError("forUpdate(): skipLocked and noWait cannot both be set");
+    }
+    const strength = options?.strength ?? "update";
+    if (!(strength in LOCK_STRENGTHS)) {
+      throw new LinqError(`forUpdate(): unknown strength "${String(strength)}"`);
+    }
+    return this.with<T>({
+      k: "lock",
+      lock: {
+        strength,
+        wait: options?.skipLocked ? "skipLocked" : options?.noWait ? "noWait" : undefined,
+      },
+    }) as this;
+  }
+
   /** Groups rows; follow with `select` (and optionally `where`, which becomes HAVING). */
   groupBy<K>(key: (item: T) => K): Query<Group<K, T>, never, Env> {
     return this.with({ k: "groupBy", fn: lambda(key, "groupBy") });
@@ -701,6 +737,20 @@ export class Query<T, W = never, Env = SqlClient> implements QuerySource, Operat
     return { sql: plan.sql, params: plan.params };
   }
 }
+
+export interface LockOptions {
+  /**
+   * `update` (the default) is `FOR UPDATE`; `noKeyUpdate`, `share` and
+   * `keyShare` are Postgres' weaker locks.
+   */
+  readonly strength?: "update" | "noKeyUpdate" | "share" | "keyShare";
+  /** Skips rows another transaction has locked, rather than waiting for them. */
+  readonly skipLocked?: boolean;
+  /** Fails at once when a row is locked by another transaction, rather than waiting. */
+  readonly noWait?: boolean;
+}
+
+const LOCK_STRENGTHS = { update: 1, noKeyUpdate: 1, share: 1, keyShare: 1 };
 
 /** A query that still has a table to write to: `never` once it was projected, grouped or joined. */
 type Writable<Q, W> = [W] extends [never] ? never : Q;

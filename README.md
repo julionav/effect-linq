@@ -332,6 +332,8 @@ On a query, and on collections inside a lambda:
 `where` · `select` · `selectMany` · `orderBy` / `orderByDescending` / `thenBy` / `thenByDescending` ·
 `take` · `skip` · `distinct` · `groupBy` · `join` · `leftJoin` · `include`
 
+On a query only: `forUpdate(options?)`, see [Row locks](#row-locks).
+
 Terminal (each returns an Effect; inside a lambda they are subqueries):
 
 `yield* query` / `toArray()` · `first()` · `firstOption()` · `count()` · `any()` · `all()` · `sum()` ·
@@ -339,6 +341,55 @@ Terminal (each returns an Effect; inside a lambda they are subqueries):
 
 Also `toSql()` for logging, `quote(fn)` to keep an expression in a variable, and
 `query.asMany()` to use any query as a subquery.
+
+### Row locks
+
+`forUpdate()` locks the rows a query reads until the transaction ends:
+
+```ts
+yield *
+  db.transaction(
+    Effect.gen(function* () {
+      const account = yield* db.accounts
+        .where((a) => a.id === id)
+        .forUpdate()
+        .first();
+      // …no one else can change the row until this transaction ends
+    }),
+  );
+```
+
+| Option                                               | SQL                                                 |
+| ---------------------------------------------------- | --------------------------------------------------- |
+| (none)                                               | `FOR UPDATE`                                        |
+| `strength: "noKeyUpdate"` / `"share"` / `"keyShare"` | `FOR NO KEY UPDATE` / `FOR SHARE` / `FOR KEY SHARE` |
+| `skipLocked: true`                                   | `… SKIP LOCKED`: rows locked by others are left out |
+| `noWait: true`                                       | `… NOWAIT`: fail at once instead of waiting         |
+
+It composes with `where`, `orderBy`, `take`, `skip` and `select` in any order. Only the rows of
+the query's own table are locked: when the query follows a relation, the clause is
+`FOR UPDATE OF` that table. It cannot be combined with `groupBy`, `distinct` or an aggregate
+(`count()`, `sum()`, …), which Postgres cannot lock; those fail when the query is built.
+
+As the target of `executeUpdate` or `executeDelete`, the lock goes into the subquery that picks
+the rows. With `skipLocked`, that is a job queue whose workers never claim the same job:
+
+```ts
+const claimed =
+  yield *
+  db.transaction(
+    db.jobs
+      .where((j) => j.claimedBy === null)
+      .orderBy((j) => j.seq)
+      .take(10)
+      .forUpdate({ skipLocked: true })
+      .executeUpdate((j) => ({ claimedBy: worker, attempts: j.attempts + 1 }))
+      .returning(),
+  );
+// UPDATE "jobs" AS "u1" SET … FROM (SELECT "t0"."id" AS "c0" FROM "jobs" AS "t0"
+//   WHERE ("t0"."claimed_by" IS NULL) ORDER BY "t0"."seq" LIMIT 10 FOR UPDATE SKIP LOCKED) AS "s2"
+// WHERE "u1"."id" = "s2"."c0" RETURNING …
+```
 
 ### Inside a lambda
 
@@ -437,8 +488,8 @@ yield *
   database (`u.balance + amount`, relations, subqueries). `undefined` leaves a column alone;
   `null` sets it to NULL. (`cond ? value : undefined` is an expression, and its `undefined` is
   NULL.)
-- **Queries with joins or paging** work: `orderBy(…).take(10).executeDelete()` and conditions on
-  relations become a subquery on the primary key.
+- **Queries with joins, paging or a lock** work: `orderBy(…).take(10).executeDelete()`,
+  conditions on relations and `forUpdate()` become a subquery on the primary key.
 - **No accidental full-table writes.** A statement that nothing narrows (no condition left after
   folding, no paging, no inner join) is rejected; pass `{ unfiltered: true }` to mean it.
 - **Large inserts** are split to stay under Postgres' parameter limit, inside one transaction.
@@ -739,6 +790,8 @@ Known gaps, roughly in the order they would matter:
   the projection of a left-joined query is not null for unmatched rows; a `leftJoin` condition
   cannot follow a relation.
 - **Update lambdas are checked for unknown columns when they run,** not by the type checker.
+- **Row locks** cannot name other tables (`FOR UPDATE OF` is always the query's own table) and
+  cannot be used inside a lambda.
 - **`include` is one level**, by name. For filtered or nested loading, use `select`.
 - **`groupBy` must be followed by `select`**; groups cannot be materialized as arrays.
 - **JSON paths read what is stored.** A schema that transforms values inside a JSON column (a

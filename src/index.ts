@@ -7,6 +7,7 @@ export {
   type Included,
   type Insert,
   type InsertOne,
+  type LockOptions,
   type Many,
   type Materialize,
   type Mutation,

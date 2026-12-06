@@ -70,7 +70,21 @@ export type Op =
       readonly result: Callable;
     }
   | { readonly k: "selectMany"; readonly fn: Callable; readonly result: Callable | undefined }
-  | { readonly k: "include"; readonly key: string };
+  | { readonly k: "include"; readonly key: string }
+  | { readonly k: "lock"; readonly lock: Lock };
+
+/** A row-level lock: `FOR UPDATE`, `FOR SHARE`, … with `SKIP LOCKED` or `NOWAIT`. */
+export interface Lock {
+  readonly strength: "update" | "noKeyUpdate" | "share" | "keyShare";
+  readonly wait: "skipLocked" | "noWait" | undefined;
+}
+
+const LOCK_STRENGTH: Record<Lock["strength"], string> = {
+  update: "UPDATE",
+  noKeyUpdate: "NO KEY UPDATE",
+  share: "SHARE",
+  keyShare: "KEY SHARE",
+};
 
 export const QueryTypeId: unique symbol = Symbol.for("effect-linq/Query") as never;
 
@@ -247,6 +261,9 @@ export class Select {
   distinct = false;
   /** GROUP BY has been applied and projected */
   grouped = false;
+  /** the alias of what FROM reads, which a lock names when there are joins */
+  alias = "";
+  lock: Lock | null = null;
   shape: Sym = TRUE;
 }
 
@@ -494,6 +511,7 @@ export class Translator {
     const select = new Select();
     const alias = this.alias("t");
     select.from = [tableName(source.table), " AS ", ident(alias)];
+    select.alias = alias;
     select.shape = this.entity(source.table, source.rels, alias, select, false);
     for (const op of source.ops) this.applyOp(select, op);
     return select;
@@ -551,12 +569,14 @@ export class Translator {
       }
       case "distinct": {
         if (select.shape.k === "group") fail("distinct cannot follow groupBy; add a select first");
+        if (select.lock !== null) fail("distinct cannot be combined with forUpdate()");
         if (select.limit !== null || select.offset !== null) this.pushdown(select);
         select.distinct = true;
         select.orderBy = [];
         return;
       }
       case "groupBy": {
+        if (select.lock !== null) fail("groupBy cannot be combined with forUpdate()");
         this.plain(select, "groupBy");
         const key = this.apply(op.fn, [select.shape]);
         select.groupBy = this.leaves(key, false);
@@ -572,6 +592,7 @@ export class Translator {
           right.joins.length === 0 &&
           right.where.length === 0 &&
           right.groupBy === null &&
+          right.lock === null &&
           !this.isWindowed(right) &&
           right.shape.k === "entity" &&
           right.shape.owner === right;
@@ -619,6 +640,14 @@ export class Translator {
           op.result === undefined
             ? inner.shape
             : this.apply(op.result, [select.shape, inner.shape]);
+        return;
+      }
+      case "lock": {
+        if (select.shape.k === "group" || select.grouped || select.groupBy !== null) {
+          fail("forUpdate() cannot be combined with groupBy (Postgres cannot lock groups)");
+        }
+        if (select.distinct) fail("forUpdate() cannot be combined with distinct");
+        select.lock = op.lock;
         return;
       }
       case "include": {
@@ -762,6 +791,8 @@ export class Translator {
     select.offset = null;
     select.distinct = false;
     select.grouped = false;
+    select.alias = alias;
+    select.lock = null;
     select.shape = shape;
   }
 
@@ -785,6 +816,13 @@ export class Translator {
     }
     if (select.limit !== null) out.push(` LIMIT ${select.limit}`);
     if (select.offset !== null) out.push(` OFFSET ${select.offset}`);
+    if (select.lock !== null) {
+      out.push(" FOR ", LOCK_STRENGTH[select.lock.strength]);
+      // the joined rows of relations are not locked (nor can the nullable side of a LEFT JOIN be)
+      if (select.joins.length > 0) out.push(" OF ", ident(select.alias));
+      if (select.lock.wait === "skipLocked") out.push(" SKIP LOCKED");
+      else if (select.lock.wait === "noWait") out.push(" NOWAIT");
+    }
     return out;
   }
 
@@ -2293,6 +2331,12 @@ export const compileQuery = (
   t.materialize = materialize;
   const columns: Array<Frag> = [];
   if (terminal.k === "scalar") {
+    if (source.ops.some((op) => op.k === "lock")) {
+      fail(
+        `forUpdate() cannot be combined with ${terminal.name}() (Postgres does not lock ` +
+          "rows for an aggregate); lock them with a query that returns them",
+      );
+    }
     const args = terminal.args.map(terminalArg);
     const result = t.collCall({ k: "coll", make: () => t.build(source) }, terminal.name, args);
     const reader = t.plan(result, columns, false);
