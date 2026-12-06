@@ -6,6 +6,7 @@
  * the parts that depend on the database.
  */
 import { LinqError, fail } from "./errors.ts";
+import { type FilterScope, parameter, sameScope } from "./filters.ts";
 import { type Node, type Pattern, type Quote, QuoteSymbol } from "./ir.ts";
 import { and, compileFrag, type Frag, ident, join, Param } from "./sql.ts";
 import {
@@ -96,6 +97,8 @@ export interface QuerySource {
   readonly ops: ReadonlyArray<Op>;
   /** the client it runs on, when not the environment's (typed in query.ts) */
   readonly client?: any;
+  /** the query filter parameters of the context it came from, see `hasQueryFilter` */
+  readonly scope?: FilterScope;
 }
 
 const isQuerySource = (u: unknown): u is QuerySource =>
@@ -156,6 +159,8 @@ interface EntitySym {
   readonly nullable: boolean;
   readonly navs: Map<string, Sym>;
   readonly includes: ReadonlyMap<string, Sym> | undefined;
+  /** the query filter parameters its relations are read with */
+  readonly scope: FilterScope;
 }
 
 interface ObjectSym {
@@ -269,6 +274,8 @@ export class Select {
   alias = "";
   lock: Lock | null = null;
   shape: Sym = TRUE;
+  /** how many of the first conditions in `where` are query filters */
+  filtered = 0;
 }
 
 type Row = Record<string | number, any>;
@@ -488,6 +495,12 @@ export class Translator {
   private counter = 0;
   /** set by a session, to track the rows it loads */
   materialize: Materializer | undefined = undefined;
+  /** the query filter parameters of the statement being compiled */
+  readonly scope: FilterScope;
+
+  constructor(scope?: FilterScope) {
+    this.scope = scope;
+  }
 
   alias(prefix: string): string {
     return `${prefix}${this.counter++}`;
@@ -501,6 +514,7 @@ export class Translator {
     alias: string,
     owner: Select,
     nullable: boolean,
+    scope: FilterScope = this.scope,
   ): EntitySym {
     const prefix = `${ident(alias)}.`;
     return {
@@ -512,17 +526,62 @@ export class Translator {
       nullable,
       navs: new Map(),
       includes: undefined,
+      scope,
     };
   }
 
   build(source: QuerySource): Select {
     const select = new Select();
     const alias = this.alias("t");
+    const scope = this.scopeOf(source);
     select.from = [tableName(source.table), " AS ", ident(alias)];
     select.alias = alias;
-    select.shape = this.entity(source.table, source.rels, alias, select, false);
+    const row = this.entity(source.table, source.rels, alias, select, false, scope);
+    select.shape = row;
+    select.where = this.filters(row);
+    select.filtered = select.where.length;
     for (const op of source.ops) this.applyOp(select, op);
     return select;
+  }
+
+  /**
+   * The filter parameters a query is read with: its own context's, or, for a
+   * query of an unbound context used inside another, the enclosing one's.
+   */
+  private scopeOf(source: QuerySource): FilterScope {
+    const own = source.scope;
+    if (own === undefined) return this.scope;
+    if (this.scope !== undefined && !sameScope(own, this.scope)) {
+      fail(
+        "a query of a context bound with other query filter parameters was used inside this " +
+          "one; build both from the same bound context",
+      );
+    }
+    return own;
+  }
+
+  /**
+   * The conditions of the query filters of the row's table, under the row's
+   * parameters. A filtered table read without its parameters is a defect.
+   */
+  filters(row: EntitySym): Array<Frag> {
+    const filters = row.table.filters;
+    if (filters === undefined || filters.length === 0 || row.scope === "off") return [];
+    const out: Array<Frag> = [];
+    for (const filter of filters) {
+      parameter(row.table, row.scope, filter.name);
+      const joins = row.owner.joins.length;
+      const test = this.apply(callable(filter.quote), [row, constant(row.scope)]);
+      if (row.owner.joins.length !== joins) {
+        fail(
+          `the query filter "${filter.name}" of "${row.table.name}" follows a relation; ` +
+            "a query filter can only use the row's own columns",
+        );
+      }
+      if (test.k === "const" && test.value) continue;
+      out.push(this.bool(test));
+    }
+    return out;
   }
 
   private isWindowed(select: Select): boolean {
@@ -605,7 +664,7 @@ export class Translator {
         if (right.shape.k === "group") fail("a grouped query must be projected before joining");
         const simple =
           right.joins.length === 0 &&
-          right.where.length === 0 &&
+          right.where.length === right.filtered &&
           right.groupBy === null &&
           right.lock === null &&
           !this.isWindowed(right) &&
@@ -616,7 +675,9 @@ export class Translator {
         this.reown(shape, select);
         // the ON clause sees the joined row as present; the result may not
         const before = select.joins.length;
-        const on = this.bool(this.apply(op.on, [select.shape, shape]));
+        // the query filters of the joined table belong to its ON clause
+        const filters = simple ? right.where : [];
+        const on = and([this.bool(this.apply(op.on, [select.shape, shape])), ...filters]);
         if (select.joins.length === before) {
           select.joins.push({ kind: op.left ? "LEFT JOIN" : "INNER JOIN", sql: right.from, on });
         } else if (!op.left) {
@@ -806,6 +867,7 @@ export class Translator {
             nullable: sym.nullable,
             navs: new Map(),
             includes,
+            scope: sym.scope,
           };
         }
         case "object": {
@@ -891,6 +953,7 @@ export class Translator {
     select.derived = true;
     select.joins = [];
     select.where = [];
+    select.filtered = 0;
     select.groupBy = null;
     select.having = [];
     select.orderBy = orderBy;
@@ -1481,22 +1544,37 @@ export class Translator {
       return {
         k: "coll",
         make: () => {
-          const select = this.build({ table: relation.target, rels: source.rels, ops: [] });
+          const select = this.build({
+            table: relation.target,
+            rels: source.rels,
+            ops: [],
+            scope: source.scope,
+          });
           select.where.push(this.bool(this.apply(on, [source, select.shape])));
           return select;
         },
       };
     }
     const alias = this.alias("t");
-    const nullable = relation.kind === "optional" || source.nullable;
     // Inside the ON clause the joined row exists, so its columns are compared
     // with plain `=` (which can use an index), not as possibly-absent values.
-    const present = this.entity(relation.target, source.rels, alias, source.owner, false);
+    const present = this.entity(
+      relation.target,
+      source.rels,
+      alias,
+      source.owner,
+      false,
+      source.scope,
+    );
+    const condition = this.bool(this.apply(on, [source, present]));
+    const filters = this.filters(present);
     source.owner.joins.push({
       kind: "LEFT JOIN",
       sql: [tableName(relation.target), " AS ", ident(alias)],
-      on: this.bool(this.apply(on, [source, present])),
+      on: and([condition, ...filters]),
     });
+    // a related row the query filters hide reads as absent, even through `hasOne`
+    const nullable = relation.kind === "optional" || source.nullable || filters.length > 0;
     return nullable ? { ...present, nullable: true, navs: new Map() } : present;
   }
 
@@ -2442,7 +2520,7 @@ export const compileQuery = (
   terminal: Terminal,
   materialize?: Materializer,
 ): Plan => {
-  const t = new Translator();
+  const t = new Translator(source.scope);
   t.materialize = materialize;
   const columns: Array<Frag> = [];
   if (terminal.k === "scalar") {

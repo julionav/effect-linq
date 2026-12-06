@@ -17,6 +17,7 @@ import { Cause, Data, Effect, Equal, Option, Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 import { fail, LinqError } from "./errors.ts";
+import { checkScoped, type FilterScope, sameScope, scopedColumns } from "./filters.ts";
 import { bind, compileInsert, insertBatchSize } from "./mutate.ts";
 import {
   type IsOpaque,
@@ -29,7 +30,15 @@ import {
 } from "./query.ts";
 import { compileFrag, type Frag, ident, join } from "./sql.ts";
 import type { AnyTable, Column, InsertOf, RowOf } from "./table.ts";
-import { callable, compileQuery, type Op, type Plan, tableName } from "./translate.ts";
+import {
+  callable,
+  compileQuery,
+  type Op,
+  type Plan,
+  Select,
+  tableName,
+  Translator,
+} from "./translate.ts";
 
 /** A row was changed or deleted by someone else since this session read it. */
 export class ConcurrencyError extends Data.TaggedError("ConcurrencyError")<{
@@ -543,11 +552,21 @@ const valuesList = (
   ];
 };
 
+/** The conditions of the table's query filters, over the row `t` of a statement. */
+const filtersOf = (table: AnyTable, scope: FilterScope): Array<Frag> => {
+  if (table.filters === undefined || table.filters.length === 0) return [];
+  const t = new Translator(scope);
+  return t
+    .filters(t.entity(table, undefined, "t", new Select(), false))
+    .map((frag) => [" AND ", frag]);
+};
+
 /** One UPDATE for many rows: the new values are joined on the primary key. */
 const updateStatement = (
   table: AnyTable,
   changed: ReadonlyArray<Column>,
   refs: ReadonlyArray<Ref>,
+  scope: FilterScope,
 ): Plan => {
   const version = table.version;
   const keys = identity(table);
@@ -574,10 +593,11 @@ const updateStatement = (
     [...keys.map((_, i) => ident(`k${i}`)), ...changed.map((_, i) => ident(`n${i}`))].join(", "),
     ") WHERE ",
     keys.map((col, i) => `t.${ident(col.name)} = v.${ident(`k${i}`)}`).join(" AND "),
+    ...filtersOf(table, scope),
   ]);
 };
 
-const deleteStatement = (table: AnyTable, refs: ReadonlyArray<Ref>): Plan => {
+const deleteStatement = (table: AnyTable, refs: ReadonlyArray<Ref>, scope: FilterScope): Plan => {
   const keys = identity(table);
   const rows = refs.map((ref): Frag => [
     "(",
@@ -596,6 +616,7 @@ const deleteStatement = (table: AnyTable, refs: ReadonlyArray<Ref>): Plan => {
     keys.map((_, i) => ident(`k${i}`)).join(", "),
     ") WHERE ",
     keys.map((col, i) => `t.${ident(col.name)} = v.${ident(`k${i}`)}`).join(" AND "),
+    ...filtersOf(table, scope),
   ]);
 };
 
@@ -616,8 +637,24 @@ export class Session<Env = SqlClient> {
   /** The client the session runs on, when it came from a context service. */
   private readonly client: SqlClient | undefined;
 
-  constructor(client?: SqlClient) {
+  /**
+   * The query filter parameters of its context. A session started on its
+   * own takes those of the first query it runs.
+   */
+  private scope: FilterScope;
+
+  constructor(client?: SqlClient, scope?: FilterScope) {
     this.client = client;
+    this.scope = scope;
+  }
+
+  /** A session writes with the filter parameters it reads with: one context's. */
+  private adopt(scope: FilterScope): void {
+    if (scope === undefined) return;
+    if (this.scope === undefined) this.scope = scope;
+    else if (!sameScope(scope, this.scope)) {
+      fail("a session cannot use queries of contexts bound with different query filter parameters");
+    }
   }
 
   private readonly stores = new Map<AnyTable, Store>();
@@ -647,7 +684,12 @@ export class Session<Env = SqlClient> {
 
   /** Runs the query and tracks every table row in its result. */
   load<T>(query: Query<T, any, any>): QueryEffect<Array<Tracked<Materialize<T>>>, never, Env> {
-    return this.run(runPlan(() => compileQuery(query, { k: "all" }, this.materialize)));
+    return this.run(
+      runPlan(() => {
+        this.adopt(query.scope);
+        return compileQuery(query, { k: "all" }, this.materialize);
+      }),
+    );
   }
 
   /** The first row, tracked; fails with `NoSuchElementError` when there is none. */
@@ -664,7 +706,10 @@ export class Session<Env = SqlClient> {
   ): QueryEffect<Option.Option<Tracked<Materialize<T>>>, never, Env> {
     return this.run(
       Effect.map(
-        runPlan<Array<any>>(() => compileQuery(query, { k: "first" }, this.materialize)),
+        runPlan<Array<any>>(() => {
+          this.adopt(query.scope);
+          return compileQuery(query, { k: "first" }, this.materialize);
+        }),
         (rows) => (rows.length === 0 ? Option.none() : Option.some(rows[0])),
       ),
     );
@@ -681,6 +726,11 @@ export class Session<Env = SqlClient> {
     return this.run(
       Effect.suspend(() => {
         const target = table.table;
+        try {
+          this.adopt(table.scope);
+        } catch (error) {
+          return Effect.die(error);
+        }
         const pk = target.primaryKey;
         if (pk.length === 0)
           return Effect.die(new LinqError(`"${target.name}" has no primary key`));
@@ -710,7 +760,7 @@ export class Session<Env = SqlClient> {
             captures: values.map((value) => () => value),
           }),
         };
-        const source = { table: target, rels: table.rels, ops: [where] };
+        const source = { table: target, rels: table.rels, ops: [where], scope: this.scope };
         return Effect.map(
           runPlan<Array<any>>(() => compileQuery(source, { k: "first" }, this.materialize)),
           (rows) => (rows.length === 0 ? Option.none() : Option.some(rows[0])),
@@ -728,6 +778,13 @@ export class Session<Env = SqlClient> {
   add<T, W extends AnyTable>(table: Query<T, W, any>, row: InsertOf<W>): Tracked<RowOf<W>> {
     if (table.ops.length > 0) fail("add() expects a table, not a query");
     if (typeof row !== "object" || row === null) return fail("add() expects an object");
+    this.adopt(table.scope);
+    // the columns a query filter scopes take the filter's parameter
+    for (const [col, value] of scopedColumns(table.table, this.scope)) {
+      const given = (row as Row)[col.key];
+      if (given === undefined) (row as Row)[col.key] = value;
+      else checkScoped(table.table, col, given, value, "add()");
+    }
     this.added.push({ store: this.store(table.table), entity: row });
     return row as never;
   }
@@ -953,7 +1010,7 @@ export class Session<Env = SqlClient> {
     // inserts: one statement per table, returning what the database filled in
     for (const [store, pending] of grouped(this.added, (item) => item.store)) {
       const table = store.table;
-      const source = { table, rels: undefined, ops: [] };
+      const source = { table, rels: undefined, ops: [], scope: this.scope };
       for (const batch of chunks(pending, insertBatchSize(table))) {
         // Only what the database decided has to come back: the key, and the
         // columns some row left for it to fill in.
@@ -1013,11 +1070,18 @@ export class Session<Env = SqlClient> {
               "updated (it is not in the model's update variant)",
           );
         }
+        // a tracked row may not be moved out of the query filter's scope
+        for (const [col, value] of scopedColumns(table, this.scope)) {
+          if (!cols.includes(col)) continue;
+          for (const item of group) {
+            checkScoped(table, col, entityOf(item.ref)[col.key], value, "saveChanges()");
+          }
+        }
         const width = identity(table).length + cols.length;
         for (const batch of chunks(group, Math.max(1, Math.floor(MAX_PARAMS / width)))) {
           const refs = batch.map((item) => item.ref);
           statements.push({
-            plan: updateStatement(table, cols, refs),
+            plan: updateStatement(table, cols, refs, this.scope),
             done: (count: number) => {
               if (count !== refs.length) return stale(table, "update", refs.length, count);
               commit.push(() => {
@@ -1040,7 +1104,7 @@ export class Session<Env = SqlClient> {
       const table = store.table;
       for (const batch of chunks(refs, Math.floor(MAX_PARAMS / identity(table).length))) {
         statements.push({
-          plan: deleteStatement(table, batch),
+          plan: deleteStatement(table, batch, this.scope),
           done: (count: number) => {
             if (count !== batch.length) return stale(table, "delete", batch.length, count);
             commit.push(() => {
@@ -1065,4 +1129,5 @@ const NONE: Array<Column> = [];
 export const session = (): Session => new Session();
 
 /** A unit of work on a given client: what a context service's `session()` returns. */
-export const sessionOn = (client: SqlClient): Session<never> => new Session<never>(client);
+export const sessionOn = (client: SqlClient, scope?: FilterScope): Session<never> =>
+  new Session<never>(client, scope);

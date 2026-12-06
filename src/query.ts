@@ -2,6 +2,7 @@ import { Cause, Effect, Option, Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 import { LinqError } from "./errors.ts";
+import { type FilterScope, fillScoped } from "./filters.ts";
 import { type Quote, QuoteSymbol } from "./ir.ts";
 import {
   compileDelete,
@@ -383,21 +384,30 @@ const values = (input: unknown, operator: string): Values =>
 
 const insertRows = (
   source: QuerySource,
-  rows: ReadonlyArray<unknown>,
+  input: ReadonlyArray<unknown>,
   conflict: Conflict | undefined,
   single: boolean,
 ): any => {
-  const compile = (returning: Returning, batch = rows, validated = false) =>
+  const compile = (returning: Returning, batch = input, validated = false) =>
     compileInsert(source, batch, conflict, returning, single, validated);
   const model = source.table.model;
   const run = (returning: Returning): QueryEffect<unknown> =>
-    model === undefined
-      ? insert(returning, rows)
-      : // the model fills in what the application generates (ids, timestamps) and validates
-        Effect.flatMap(
-          Effect.forEach(rows, (row) => model.makeInsert(row)),
-          (made) => insert(returning, made, true),
-        );
+    Effect.suspend(() => {
+      let rows: ReadonlyArray<unknown>;
+      try {
+        // the columns a query filter scopes are filled in before the model validates
+        rows = input.map((row) => fillScoped(source.table, source.scope, row, "insert()"));
+      } catch (error) {
+        return Effect.die(error);
+      }
+      return model === undefined
+        ? insert(returning, rows)
+        : // the model fills in what the application generates (ids, timestamps) and validates
+          Effect.flatMap(
+            Effect.forEach(rows, (row) => model.makeInsert(row)),
+            (made) => insert(returning, made, true),
+          );
+    });
   const insert = (
     returning: Returning,
     rows: ReadonlyArray<unknown>,
@@ -469,20 +479,25 @@ export class Query<T, W = never, Env = SqlClient> implements QuerySource, Operat
   /** The client the query runs on, when it came from a context service; otherwise the environment's. */
   readonly client: SqlClient | undefined;
 
+  /** The query filter parameters of the context it came from (see `hasQueryFilter`). */
+  readonly scope: FilterScope;
+
   constructor(
     table: AnyTable,
     rels: Relations | undefined,
     ops: ReadonlyArray<Op>,
     client?: SqlClient,
+    scope?: FilterScope,
   ) {
     this.table = table;
     this.rels = rels;
     this.ops = ops;
     this.client = client;
+    this.scope = scope;
   }
 
   private with<R>(op: Op): Query<R, any, Env> {
-    return new Query(this.table, this.rels, [...this.ops, op], this.client);
+    return new Query(this.table, this.rels, [...this.ops, op], this.client, this.scope);
   }
 
   // ----- operators

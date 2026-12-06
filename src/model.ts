@@ -26,6 +26,7 @@ import type { Model } from "effect/schema";
 import { SqlClient } from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 import { fail } from "./errors.ts";
+import { type BindOptions, type FilterScope, type QueryFilter, scopeOf } from "./filters.ts";
 import { type Quote, QuoteSymbol } from "./ir.ts";
 import { type Database, Query, type RelationDef } from "./query.ts";
 import { type Session, sessionOn } from "./session.ts";
@@ -114,8 +115,18 @@ export interface Rel<T, Kind> {
   readonly kind: Kind;
 }
 
-/** Entity-level configuration, as in EF Core's `Entity<T>(e => ...)`. */
-export class EntityBuilder<M extends Model.Any, R = {}> {
+interface FilterSpec {
+  readonly name: string;
+  readonly quote: Quote;
+  /** set by `scopedBy` */
+  readonly field?: string;
+}
+
+/**
+ * Entity-level configuration, as in EF Core's `Entity<T>(e => ...)`. `R` are
+ * its relations and `S` the fields `scopedBy` fills in on insert.
+ */
+export class EntityBuilder<M extends Model.Any, R = {}, S extends string = never> {
   /** @internal */
   readonly state: {
     table?: string;
@@ -124,7 +135,58 @@ export class EntityBuilder<M extends Model.Any, R = {}> {
     properties: Map<string, PropertyBuilder>;
     indexes: Array<{ columns: ReadonlyArray<string>; unique: boolean; name: string | undefined }>;
     relations: Array<RelationSpec>;
-  } = { properties: new Map(), indexes: [], relations: [] };
+    filters: Array<FilterSpec>;
+  } = { properties: new Map(), indexes: [], relations: [], filters: [] };
+
+  /**
+   * A query filter (EF Core's `HasQueryFilter`): a condition on every row of
+   * this entity that a context bound with the parameter `name` applies
+   * wherever the table is read or written, relations and subqueries
+   * included. A context bound without it cannot read the table at all,
+   * unless it was bound with `{ filters: "off" }`.
+   *
+   * ```ts
+   * entity(Pin, (e) => e.hasQueryFilter("org", (p, { org }: { org: string }) => p.orgId === org))
+   * const db = AppDb.on(client, { filters: { org: orgId } })
+   * ```
+   */
+  hasQueryFilter<const N extends string, P>(
+    name: N,
+    filter: (row: M["Type"], params: P) => boolean,
+  ): this {
+    const quote =
+      ((filter as any)[QuoteSymbol] as Quote | undefined) ??
+      fail(
+        `query filter "${name}": the lambda was not compiled to an expression tree. ` +
+          "Add the effect-linq plugin to your build, or run Node with --import @blitz/effect-linq/register",
+      );
+    this.state.filters.push({ name, quote });
+    return this;
+  }
+
+  /**
+   * The query filter `row.field === params[name]`, which also fills `field`
+   * in from the parameter on insert (an insert that gives another value is a
+   * defect), and keeps updates from changing it.
+   *
+   * ```ts
+   * entity(Pin, (e) => e.scopedBy("org", "orgId"))
+   * ```
+   */
+  scopedBy<K extends FieldKey<M>>(name: string, field: K): EntityBuilder<M, R, S | K> {
+    const condition = {
+      t: "b" as const,
+      op: "===" as const,
+      l: { t: "m" as const, o: { t: "p" as const, n: "row" }, n: field },
+      r: { t: "m" as const, o: { t: "p" as const, n: "params" }, n: name },
+    };
+    this.state.filters.push({
+      name,
+      field,
+      quote: { ast: { v: 1, p: ["row", "params"], b: condition, loc: "scopedBy" }, captures: [] },
+    });
+    return this as never;
+  }
 
   /** The table's name (and schema). Defaults to the entity's key in the context. */
   toTable(name: string, options?: { readonly schema?: string }): this {
@@ -165,7 +227,7 @@ export class EntityBuilder<M extends Model.Any, R = {}> {
     name: N,
     target: () => T,
     on: ((row: M["Type"], other: T["Type"]) => boolean) | ForeignKey<FieldKey<M>>,
-  ): EntityBuilder<M, R & { readonly [K in N]: Rel<T, "one"> }> {
+  ): EntityBuilder<M, R & { readonly [K in N]: Rel<T, "one"> }, S> {
     return this.relation(name, "one", target, on);
   }
 
@@ -174,7 +236,7 @@ export class EntityBuilder<M extends Model.Any, R = {}> {
     name: N,
     target: () => T,
     on: ((row: M["Type"], other: T["Type"]) => boolean) | ForeignKey<FieldKey<M>>,
-  ): EntityBuilder<M, R & { readonly [K in N]: Rel<T, "optional"> }> {
+  ): EntityBuilder<M, R & { readonly [K in N]: Rel<T, "optional"> }, S> {
     return this.relation(name, "optional", target, on);
   }
 
@@ -183,7 +245,7 @@ export class EntityBuilder<M extends Model.Any, R = {}> {
     name: N,
     target: () => T,
     on: ((row: M["Type"], other: T["Type"]) => boolean) | ForeignKey<FieldKey<T>>,
-  ): EntityBuilder<M, R & { readonly [K in N]: Rel<T, "many"> }> {
+  ): EntityBuilder<M, R & { readonly [K in N]: Rel<T, "many"> }, S> {
     return this.relation(name, "many", target, on);
   }
 
@@ -210,32 +272,32 @@ export class EntityBuilder<M extends Model.Any, R = {}> {
 }
 
 /** An entity of a context: a model and its configuration. See {@link entity}. */
-export interface EntityConfig<M extends Model.Any, R> {
+export interface EntityConfig<M extends Model.Any, R, S extends string = never> {
   readonly model: M;
-  readonly builder: EntityBuilder<M, R>;
+  readonly builder: EntityBuilder<M, R, S>;
 }
 
 /** Declares an entity: an Effect `Model.Class`, and how it maps to a table. */
-export const entity = <M extends Model.Any, R = {}>(
+export const entity = <M extends Model.Any, R = {}, S extends string = never>(
   model: M,
-  configure?: (entity: EntityBuilder<M>) => EntityBuilder<M, R>,
-): EntityConfig<M, R> => {
+  configure?: (entity: EntityBuilder<M>) => EntityBuilder<M, R, S>,
+): EntityConfig<M, R, S> => {
   const builder = new EntityBuilder<M>();
-  return { model, builder: (configure?.(builder) ?? builder) as EntityBuilder<M, R> };
+  return { model, builder: (configure?.(builder) ?? builder) as EntityBuilder<M, R, S> };
 };
 
 // ----------------------------------------------------------------- context
 
-type Entities = { readonly [key: string]: EntityConfig<any, any> };
+type Entities = { readonly [key: string]: EntityConfig<any, any, any> };
 
 type TablesOf<Es extends Entities> = {
-  readonly [K in keyof Es & string]: Es[K] extends EntityConfig<infer M, any>
-    ? ModelTable<K, M>
+  readonly [K in keyof Es & string]: Es[K] extends EntityConfig<infer M, any, infer S>
+    ? ModelTable<K, M, S>
     : never;
 };
 
 type KeyOfModel<Es extends Entities, T> = {
-  [K in keyof Es & string]: Es[K] extends EntityConfig<infer M, any>
+  [K in keyof Es & string]: Es[K] extends EntityConfig<infer M, any, any>
     ? [M] extends [T]
       ? [T] extends [M]
         ? K
@@ -245,7 +307,7 @@ type KeyOfModel<Es extends Entities, T> = {
 }[keyof Es & string];
 
 type RelationsOf<Es extends Entities> = {
-  readonly [K in keyof Es & string]: Es[K] extends EntityConfig<infer M, infer R>
+  readonly [K in keyof Es & string]: Es[K] extends EntityConfig<infer M, infer R, any>
     ? {
         readonly [N in keyof R]: R[N] extends Rel<
           infer T extends Model.Any,
@@ -271,13 +333,20 @@ export interface ContextOptions {
 export interface ContextModel {
   readonly tables: ReadonlyArray<AnyTable>;
   readonly tableOf: (model: Model.Any) => AnyTable;
+  /** The names of the query filters the entities declare. */
+  readonly filters: ReadonlySet<string>;
 }
+
+export type { BindOptions } from "./filters.ts";
 
 /** One query per entity, as `database` gives, plus the model they were built from. */
 export type DbContext<Es extends Entities> = Database<TablesOf<Es>, RelationsOf<Es>> & {
   readonly $model: ContextModel;
-  /** This context bound to a client known at run time. See {@link bindContext}. */
-  readonly on: (client: SqlClient) => BoundContext<Es>;
+  /**
+   * This context bound to a client known at run time, and to the parameters
+   * of its query filters. See {@link bindContext}.
+   */
+  readonly on: (client: SqlClient, options?: BindOptions) => BoundContext<Es>;
 };
 
 /** A model's `makeEffect` fails with a schema issue; everything else here fails with `SchemaError`. */
@@ -370,6 +439,7 @@ export const dbContext = <const Es extends Entities>(
   const naming =
     options.naming === "snake_case" ? snakeCase : (options.naming ?? ((name: string) => name));
   const byModel = new Map<unknown, AnyTable>();
+  const filterNames = new Set<string>();
   const tables: Record<string, AnyTable> = {};
   const pending: Array<{
     table: AnyTable;
@@ -483,10 +553,22 @@ export const dbContext = <const Es extends Entities>(
       };
     });
     const fks: Array<ForeignKeyDdl> = [];
+    const filters: Array<QueryFilter> = state.filters.map((filter) => {
+      if (filter.field !== undefined && !(filter.field in base.columns)) {
+        fail(`entity "${key}": scopedBy("${filter.name}") on unknown field "${filter.field}"`);
+      }
+      filterNames.add(filter.name);
+      return {
+        name: filter.name,
+        quote: filter.quote,
+        column: filter.field === undefined ? undefined : base.columns[filter.field],
+      };
+    });
     const table: AnyTable = {
       ...base,
       model: info,
       ddl: { columns: ddlColumns, indexes, foreignKeys: fks },
+      ...(filters.length > 0 ? { filters } : {}),
     };
     if (byModel.has(model)) fail(`dbContext: the model of "${key}" is used by two entities`);
     byModel.set(model, table);
@@ -555,10 +637,11 @@ export const dbContext = <const Es extends Entities>(
   const model: ContextModel = {
     tables: Object.values(tables),
     tableOf: (m) => tableOf(m, "tableOf()"),
+    filters: filterNames,
   };
   Object.defineProperty(out, "$model", { value: model, enumerable: false });
   Object.defineProperty(out, "on", {
-    value: (client: SqlClient) => bindContext(out as never, client),
+    value: (client: SqlClient, options?: BindOptions) => bindContext(out as never, client, options),
     enumerable: false,
   });
   return out as never;
@@ -589,20 +672,35 @@ export type BoundContext<Es extends Entities> = Database<TablesOf<Es>, Relations
  * transactions by client, so a statement run on any other client would run
  * outside that transaction.
  *
+ * `options.filters` gives the parameters of the entities' query filters
+ * (see `hasQueryFilter`): every query, write and session of the context
+ * applies them. Without them, a filtered table cannot be read or written;
+ * `{ filters: "off" }` is the explicitly unfiltered context.
+ *
  * ```ts
- * const db = bindContext(AppDb.model, requestClient) // or AppDb.on(requestClient)
+ * const db = bindContext(AppDb.model, requestClient, { filters: { org: orgId } })
+ * // or AppDb.on(requestClient, { filters: { org: orgId } })
  * ```
  */
 export const bindContext = <Es extends Entities>(
   context: DbContext<Es>,
   client: SqlClient,
+  options?: BindOptions,
 ): BoundContext<Es> => {
+  const scope: FilterScope = scopeOf(options);
+  if (scope !== undefined && scope !== "off") {
+    for (const name of Object.keys(scope)) {
+      if (!context.$model.filters.has(name)) {
+        fail(`bindContext: no entity of the context declares a query filter named "${name}"`);
+      }
+    }
+  }
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(context)) {
     const query = (context as Record<string, Query<unknown>>)[key]!;
-    out[key] = new Query(query.table, query.rels, query.ops, client);
+    out[key] = new Query(query.table, query.rels, query.ops, client, scope);
   }
-  out.session = () => sessionOn(client);
+  out.session = () => sessionOn(client, scope);
   out.transaction = (effect: Effect.Effect<unknown, unknown, unknown>) =>
     client.withTransaction(effect);
   Object.defineProperty(out, "$model", { value: context.$model, enumerable: false });
@@ -617,7 +715,9 @@ export type ContextService<Self, Id extends string, Es extends Entities> = Conte
 > & {
   /**
    * Provides the context, on the `SqlClient` of the environment:
-   * `AppDb.layer.pipe(Layer.provide(PgClient.layer(...)))`.
+   * `AppDb.layer.pipe(Layer.provide(PgClient.layer(...)))`. It is bound
+   * without query filter parameters, so an entity with a query filter cannot
+   * be read through it: bind those per request with `on`, or use `layerWith`.
    */
   readonly layer: Layer.Layer<Self, never, SqlClient>;
   /**
@@ -627,9 +727,15 @@ export type ContextService<Self, Id extends string, Es extends Entities> = Conte
   readonly model: DbContext<Es>;
   /**
    * The context bound to a client known only at run time, such as the
-   * transaction of a request: `AppDb.on(client)`. See {@link bindContext}.
+   * transaction of a request, and to the parameters of its query filters:
+   * `AppDb.on(client, { filters: { org } })`. See {@link bindContext}.
    */
-  readonly on: (client: SqlClient) => BoundContext<Es>;
+  readonly on: (client: SqlClient, options?: BindOptions) => BoundContext<Es>;
+  /**
+   * `layer` with the parameters of the query filters given, such as
+   * `{ filters: "off" }` for a privileged service.
+   */
+  readonly layerWith: (options: BindOptions) => Layer.Layer<Self, never, SqlClient>;
 };
 
 /**
@@ -660,11 +766,12 @@ export const DbContext = {
     ): ContextService<Self, Id, Es> => {
       const model = dbContext(entities, options);
       const Base = Context.Service<Self, BoundContext<Es>>()(id) as any;
-      const layer = Layer.effect(
-        Base,
-        SqlClient.use((client) => Effect.succeed(bindContext(model, client))),
-      );
-      const on = (client: SqlClient) => bindContext(model, client);
-      return Object.assign(Base, { layer, model, on }) as never;
+      const layerWith = (options?: BindOptions) =>
+        Layer.effect(
+          Base,
+          SqlClient.use((client) => Effect.succeed(bindContext(model, client, options))),
+        );
+      const on = (client: SqlClient, options?: BindOptions) => bindContext(model, client, options);
+      return Object.assign(Base, { layer: layerWith(), layerWith, model, on }) as never;
     },
 };
