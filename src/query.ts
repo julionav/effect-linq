@@ -309,15 +309,41 @@ export type Mutation<T, W, Env = SqlClient> = WriteEffect<number, Env> & Returna
 
 export interface Conflictable<T, W, Env = SqlClient> {
   /** Skips rows that violate a unique constraint (on `target`, or any). */
-  onConflictDoNothing(target?: ConflictTarget<W>): Mutation<T, W, Env>;
+  onConflictDoNothing(
+    target?: ConflictTarget<W>,
+    options?: ConflictTargetOptions<W>,
+  ): Mutation<T, W, Env>;
   /**
    * Upsert: when a row with the same `target` exists, updates it instead.
    * Without `values`, the existing row takes every inserted value.
+   *
+   * ```ts
+   * db.positions.insert(row).onConflictDoUpdate("deviceId", undefined, {
+   *   where: (existing, proposed) => existing.at < proposed.at, // only a newer position
+   * })
+   * ```
    */
   onConflictDoUpdate(
     target: ConflictTarget<W>,
     values?: UpdateOf<W> | ((existing: RowOf<W>, proposed: RowOf<W>) => UpdateOf<W>),
+    options?: ConflictUpdateOptions<W>,
   ): Mutation<T, W, Env>;
+}
+
+export interface ConflictTargetOptions<W> {
+  /**
+   * The predicate of a partial unique index (`ON CONFLICT (…) WHERE …`), for
+   * Postgres to find it: `(row) => row.deletedAt === null`.
+   */
+  readonly targetWhere?: (row: RowOf<W>) => boolean;
+}
+
+export interface ConflictUpdateOptions<W> extends ConflictTargetOptions<W> {
+  /**
+   * Updates the existing row only when this holds (`DO UPDATE … WHERE`);
+   * otherwise the row is left as it is, and is not returned.
+   */
+  readonly where?: (existing: RowOf<W>, proposed: RowOf<W>) => boolean;
 }
 
 type ConflictTarget<W> = (keyof RowOf<W> & string) | ReadonlyArray<keyof RowOf<W> & string>;
@@ -678,13 +704,29 @@ export class Query<T, W = never, Env = SqlClient> implements QuerySource, Operat
     const conflicting = (conflict: Conflict) => insertRows(this, rows, conflict, false);
     const target = (keys: string | ReadonlyArray<string> | undefined) =>
       keys === undefined ? undefined : typeof keys === "string" ? [keys] : keys;
+    const targetWhere = (options: ConflictTargetOptions<any> | undefined) =>
+      options?.targetWhere === undefined ? undefined : lambda(options.targetWhere, "targetWhere");
     return Object.assign(insertRows(this, rows, undefined, single), {
-      onConflictDoNothing: (keys?: string | ReadonlyArray<string>) =>
-        conflicting({ target: target(keys), update: undefined }),
-      onConflictDoUpdate: (keys: string | ReadonlyArray<string>, set?: unknown) =>
+      onConflictDoNothing: (
+        keys?: string | ReadonlyArray<string>,
+        options?: ConflictTargetOptions<any>,
+      ) =>
+        conflicting({ target: target(keys), update: undefined, targetWhere: targetWhere(options) }),
+      onConflictDoUpdate: (
+        keys: string | ReadonlyArray<string>,
+        set?: unknown,
+        options?: ConflictUpdateOptions<any>,
+      ) =>
         conflicting({
           target: target(keys),
-          update: { values: set === undefined ? undefined : values(set, "onConflictDoUpdate") },
+          update: {
+            values: set === undefined ? undefined : values(set, "onConflictDoUpdate"),
+            where:
+              options?.where === undefined
+                ? undefined
+                : lambda(options.where, "onConflictDoUpdate"),
+          },
+          targetWhere: targetWhere(options),
         }),
     });
   }

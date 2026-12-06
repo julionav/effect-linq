@@ -1,6 +1,8 @@
 export { LinqError } from "./errors.ts";
 export * as Sql from "./functions.ts";
 export {
+  type ConflictTargetOptions,
+  type ConflictUpdateOptions,
   type Database,
   type Entity,
   type Group,

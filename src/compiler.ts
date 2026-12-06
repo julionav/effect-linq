@@ -78,7 +78,14 @@ export const DEFAULT_METHODS: ReadonlyArray<string> = [
   "executeUpdate",
   "returning",
   "onConflictDoUpdate",
+  "onConflictDoNothing",
 ];
+
+/** Operators that take lambdas in an options object, and the options that hold them. */
+const OPTION_LAMBDAS: { readonly [method: string]: ReadonlySet<string> } = {
+  onConflictDoUpdate: new Set(["targetWhere", "where"]),
+  onConflictDoNothing: new Set(["targetWhere"]),
+};
 
 export const DEFAULT_FUNCTIONS: ReadonlyArray<string> = ["quote"];
 
@@ -451,6 +458,25 @@ export const compile = (
             sites.push({ fn: arg, method, index: sites.length, astName: "", thunks: [] });
           } else if (arg.type === "Identifier") {
             named.add(arg.name);
+          } else if (arg.type === "ObjectExpression" && OPTION_LAMBDAS[method] !== undefined) {
+            // `onConflictDoUpdate(key, values, { where: (existing, proposed) => ... })`
+            for (const property of arg.properties) {
+              if (
+                property.type !== "Property" ||
+                property.computed ||
+                property.method ||
+                property.key.type !== "Identifier" ||
+                !OPTION_LAMBDAS[method]!.has(property.key.name)
+              ) {
+                continue;
+              }
+              const value = unwrap(property.value);
+              if (isFunctionNode(value) && !value.async && !value.generator) {
+                sites.push({ fn: value, method, index: sites.length, astName: "", thunks: [] });
+              } else if (value.type === "Identifier") {
+                named.add(value.name);
+              }
+            }
           }
         }
       }

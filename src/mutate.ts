@@ -33,7 +33,15 @@ export interface Conflict {
   /** property names of the columns of the unique constraint */
   readonly target: ReadonlyArray<string> | undefined;
   /** `undefined`: DO NOTHING. `values: undefined`: overwrite with the inserted values. */
-  readonly update: { readonly values: Values | undefined } | undefined;
+  readonly update:
+    | {
+        readonly values: Values | undefined;
+        /** `DO UPDATE … WHERE`: over the existing row and the proposed one */
+        readonly where?: Callable | undefined;
+      }
+    | undefined;
+  /** `ON CONFLICT (…) WHERE`: the predicate of a partial unique index, over the row */
+  readonly targetWhere?: Callable | undefined;
 }
 
 export interface WriteOptions {
@@ -237,6 +245,15 @@ export const compileInsert = (
       const keys = conflict.target.map((key) => column(table, key, "onConflict"));
       statement.push(" (", keys.map((col) => ident(col.name)).join(", "), ")");
     }
+    if (conflict.targetWhere !== undefined) {
+      if (conflict.target === undefined)
+        fail("onConflict: targetWhere needs the conflicting columns");
+      // the predicate of the index: its columns are not qualified
+      const row: EntitySym = { ...target, ref: (col) => ident(col.name), navs: new Map() };
+      const test = t.apply(conflict.targetWhere, [row]);
+      if (target.owner.joins.length > 0) fail("onConflict: targetWhere cannot follow a relation");
+      if (!(test.k === "const" && test.value === true)) statement.push(" WHERE ", t.bool(test));
+    }
     if (conflict.update === undefined) {
       statement.push(" DO NOTHING");
     } else {
@@ -260,6 +277,13 @@ export const compileInsert = (
       }
       if (target.owner.joins.length > 0) fail("onConflictDoUpdate cannot follow a to-one relation");
       statement.push(" DO UPDATE SET ", setClause(items));
+      if (conflict.update.where !== undefined) {
+        const test = t.apply(conflict.update.where, [target, proposed]);
+        if (target.owner.joins.length > 0) {
+          fail("onConflictDoUpdate: where cannot follow a to-one relation");
+        }
+        if (!(test.k === "const" && test.value === true)) statement.push(" WHERE ", t.bool(test));
+      }
     }
   }
   return finish(t, statement, target, returning, single);

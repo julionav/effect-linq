@@ -493,8 +493,23 @@ yield *
 - **No accidental full-table writes.** A statement that nothing narrows (no condition left after
   folding, no paging, no inner join) is rejected; pass `{ unfiltered: true }` to mean it.
 - **Large inserts** are split to stay under Postgres' parameter limit, inside one transaction.
-- **`onConflictDoNothing(target?)`** and **`onConflictDoUpdate(target, values?)`**; without
-  `values`, the existing row takes every inserted value.
+- **`onConflictDoNothing(target?, { targetWhere })`** and
+  **`onConflictDoUpdate(target, values?, { targetWhere, where })`**; without `values`, the existing
+  row takes every inserted value. `targetWhere` is the predicate of a partial unique index
+  (`ON CONFLICT (…) WHERE …`), and `where` updates the existing row only when it holds
+  (`DO UPDATE … WHERE …`); a row it leaves alone is not counted or returned:
+
+```ts
+// one live position per device (a unique index WHERE NOT retired); keep only the newest
+yield *
+  db.positions.insert(position).onConflictDoUpdate("device", undefined, {
+    targetWhere: (p) => !p.retired,
+    where: (existing, proposed) => existing.at < proposed.at,
+  });
+// INSERT … ON CONFLICT ("device") WHERE NOT "retired"
+//   DO UPDATE SET "at" = "excluded"."at", … WHERE ("t0"."at" < "excluded"."at")
+```
+
 - The names `executeUpdate` / `executeDelete` (as in EF Core) are deliberate: the build step finds
   query lambdas by method name, and `update` is too common a name elsewhere (`Ref.update`).
 
@@ -790,6 +805,11 @@ Known gaps, roughly in the order they would matter:
   the projection of a left-joined query is not null for unmatched rows; a `leftJoin` condition
   cannot follow a relation.
 - **Update lambdas are checked for unknown columns when they run,** not by the type checker.
+- **Upsert options are written inline:** the build step finds the lambdas of `targetWhere` and
+  `where` in an object literal written in the `onConflictDoUpdate`/`onConflictDoNothing` call,
+  not in an object kept in a variable. For Postgres to match a partial index, `targetWhere`
+  should use what is inlined (booleans, `null` checks, numbers written in the lambda): a string
+  is a bind parameter, and Postgres cannot prove a predicate with a parameter implies the index's.
 - **Row locks** cannot name other tables (`FOR UPDATE OF` is always the query's own table) and
   cannot be used inside a lambda.
 - **`include` is one level**, by name. For filtered or nested loading, use `select`.
