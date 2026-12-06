@@ -539,6 +539,30 @@ export class Query<T, W = never, Env = SqlClient> implements QuerySource, Operat
   }
 
   /**
+   * One row per key (`DISTINCT ON`): the first of each key in the query's
+   * order. The key is put first in ORDER BY, as Postgres requires, so the
+   * order given before decides which row is kept:
+   *
+   * ```ts
+   * // the latest position of each device
+   * db.positions.orderByDescending((p) => p.at).distinctBy((p) => p.deviceId)
+   * ```
+   */
+  distinctBy(key: (item: T) => unknown): this {
+    return this.with<T>({ k: "distinctBy", fn: lambda(key, "distinctBy") }) as this;
+  }
+
+  /** The rows of both queries, without duplicates (`UNION`). The two must select the same shape. */
+  union(other: Query<T, any, any>): Query<T, never, Env> {
+    return this.with({ k: "union", all: false, other });
+  }
+
+  /** The rows of both queries, duplicates included (`UNION ALL`). The two must select the same shape. */
+  concat(other: Query<T, any, any>): Query<T, never, Env> {
+    return this.with({ k: "union", all: true, other });
+  }
+
+  /**
    * Locks the rows the query reads, until the transaction ends: `FOR UPDATE`,
    * or the `strength` given, with `SKIP LOCKED` or `NOWAIT`. Only the rows of
    * the query's table are locked, not those of relations it follows. Run it in

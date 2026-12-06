@@ -1194,3 +1194,139 @@ describe("errors", () => {
     expect(caught).toBe("recovered");
   });
 });
+
+describe("distinctBy", () => {
+  test("one row per key, the first in the order given", async () => {
+    const latest = db.posts
+      .orderByDescending((p) => p.createdAt)
+      .distinctBy((p) => p.authorId)
+      .select((p) => ({ author: p.authorId, title: p.title }));
+    // the key is put first in ORDER BY, as DISTINCT ON requires
+    expect(latest.toSql().sql).toBe(
+      `SELECT DISTINCT ON ("t0"."author_id") "t0"."author_id" AS "c0", "t0"."title" AS "c1" ` +
+        `FROM "linq_test"."posts" AS "t0" ORDER BY "t0"."author_id", "t0"."created_at" DESC`,
+    );
+    expect(await run(latest.toArray())).toEqual([
+      { author: 1, title: "Bernoulli numbers" },
+      { author: 2, title: "Draft: bugs" },
+      { author: 3, title: "100% kernel_stuff" },
+    ]);
+    // an order that already starts with the key is kept as it is
+    const mostViewed = db.posts
+      .orderBy((p) => p.authorId)
+      .thenByDescending((p) => p.views)
+      .distinctBy((p) => p.authorId);
+    expect(mostViewed.toSql().sql).toContain(`ORDER BY "t0"."author_id", "t0"."views" DESC`);
+    expect(await run(mostViewed.select((p) => p.id).toArray())).toEqual([1, 3, 5]);
+  });
+
+  test("operators after it apply to its rows", async () => {
+    const mostViewed = db.posts.orderByDescending((p) => p.views).distinctBy((p) => p.authorId);
+    // re-ordered, paged, filtered and counted after the rows were picked
+    expect(
+      await run(
+        mostViewed
+          .orderBy((p) => p.title)
+          .take(2)
+          .select((p) => p.id)
+          .toArray(),
+      ),
+    ).toEqual([5, 3]);
+    expect(
+      await run(
+        mostViewed
+          .where((p) => p.views < 1000n)
+          .select((p) => p.id)
+          .toArray(),
+      ),
+    ).toEqual([3]);
+    expect(await run(mostViewed.count())).toBe(3);
+    // a key of several values, and through a relation
+    expect(
+      await run(
+        db.comments
+          .orderByDescending((c) => c.score)
+          .distinctBy((c) => [c.post.authorId, c.post.published])
+          .select((c) => c.id)
+          .toArray(),
+      ),
+    ).toEqual([1, 4, 5]);
+  });
+});
+
+describe("union and concat", () => {
+  test("rows of two queries with the same shape", async () => {
+    const tagged = byId
+      .where((u) => u.isAdmin)
+      .select((u) => ({ id: u.id, name: u.name, kind: "admin" }))
+      .concat(
+        db.users
+          .where((u) => u.age === null)
+          .select((u) => ({ id: u.id, name: u.name, kind: "no age" })),
+      )
+      .orderBy((r) => r.id);
+    expect(tagged.toSql().sql).toBe(
+      `SELECT "s2"."c0" AS "c0", "s2"."c1" AS "c1", "s2"."c2" AS "c2" FROM ` +
+        `((SELECT "t0"."id" AS "c0", "t0"."name" AS "c1", $1::text AS "c2" FROM "linq_test"."users" AS "t0" WHERE "t0"."is_admin") ` +
+        `UNION ALL (SELECT "t1"."id" AS "c0", "t1"."name" AS "c1", $2::text AS "c2" FROM "linq_test"."users" AS "t1" ` +
+        `WHERE ("t1"."age" IS NULL))) AS "s2" ORDER BY "s2"."c0"`,
+    );
+    const rows = await run(tagged.toArray());
+    expect(rows).toEqual([
+      { id: 1, name: "Ada", kind: "admin" },
+      { id: 3, name: "Linus", kind: "no age" },
+    ]);
+  });
+
+  test("union removes duplicates, concat keeps them", async () => {
+    const low = db.users.where((u) => u.id <= 2).select((u) => u.name);
+    const mid = db.users.where((u) => u.id >= 2 && u.id <= 3).select((u) => u.name);
+    expect(
+      await run(
+        low
+          .union(mid)
+          .orderBy((n) => n)
+          .toArray(),
+      ),
+    ).toEqual(["Ada", "Grace", "Linus"]);
+    expect(await run(low.concat(mid).count())).toBe(4);
+    expect(await run(low.union(mid).count())).toBe(3);
+    // numbers stay numbers, and paging on either side is kept
+    const one = 1;
+    const two = 2;
+    const ranked = await run(
+      postsById
+        .take(1)
+        .select((p) => ({ id: p.id, rank: one }))
+        .concat(
+          db.posts
+            .orderByDescending((p) => p.id)
+            .take(1)
+            .select((p) => ({ id: p.id, rank: two })),
+        )
+        .orderBy((r) => r.rank)
+        .toArray(),
+    );
+    expect(ranked).toEqual([
+      { id: 1, rank: 1 },
+      { id: 5, rank: 2 },
+    ]);
+  });
+
+  test("of rows, filtered and projected afterwards", async () => {
+    const both = db.users
+      .where((u) => u.id === 5)
+      .concat(db.users.where((u) => u.id === 1))
+      .where((u) => u.name !== "Nobody")
+      .orderBy((u) => u.id);
+    expect(await names(both)).toEqual(["Ada", "O'Brien"]);
+    // relations can still be followed after the union
+    expect(await run(both.select((u) => u.manager.name).toArray())).toEqual([null, "Grace"]);
+    expect(() =>
+      db.users
+        .select((u) => ({ id: u.id }))
+        .union(db.users.select((u) => ({ name: u.name })) as never)
+        .toSql(),
+    ).toThrow(LinqError);
+  });
+});

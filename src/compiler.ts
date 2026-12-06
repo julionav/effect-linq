@@ -57,6 +57,7 @@ export const DEFAULT_METHODS: ReadonlyArray<string> = [
   "orderByDescending",
   "thenBy",
   "thenByDescending",
+  "distinctBy",
   "groupBy",
   "join",
   "leftJoin",

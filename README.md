@@ -332,7 +332,18 @@ On a query, and on collections inside a lambda:
 `where` · `select` · `selectMany` · `orderBy` / `orderByDescending` / `thenBy` / `thenByDescending` ·
 `take` · `skip` · `distinct` · `groupBy` · `join` · `leftJoin` · `include`
 
-On a query only: `forUpdate(options?)`, see [Row locks](#row-locks).
+On a query only: `distinctBy(key)`, `union(other)` / `concat(other)`, and `forUpdate(options?)`
+(see [Row locks](#row-locks)).
+
+- **`distinctBy(key)`** is `DISTINCT ON`: one row per key, the first in the order given before
+  it. Postgres needs ORDER BY to start with the key, so the key is put first:
+  `db.positions.orderByDescending((p) => p.at).distinctBy((p) => p.deviceId)` is the latest
+  position of each device (`ORDER BY "device_id", "at" DESC`). Operators after it (`orderBy`,
+  `where`, `take`, `count`) apply to the rows it kept.
+- **`union(other)`** (`UNION`, without duplicates) and **`concat(other)`** (`UNION ALL`) combine
+  two queries that select the same shape: the same table's rows, or projections with the same
+  keys. Constants become columns (`{ id: u.id, kind: "admin" }`), paging on either side is kept,
+  and anything after applies to the combined rows.
 
 Terminal (each returns an Effect; inside a lambda they are subqueries):
 
@@ -827,6 +838,8 @@ Known gaps, roughly in the order they would matter:
   not in an object kept in a variable. For Postgres to match a partial index, `targetWhere`
   should use what is inlined (booleans, `null` checks, numbers written in the lambda): a string
   is a bind parameter, and Postgres cannot prove a predicate with a parameter implies the index's.
+- **`union` and `concat`** cannot combine projections with collections or `include`d relations,
+  and `union` needs comparable values (a `json` column, unlike `jsonb`, has no equality).
 - **Row locks** cannot name other tables (`FOR UPDATE OF` is always the query's own table) and
   cannot be used inside a lambda.
 - **`include` is one level**, by name. For filtered or nested loading, use `select`.

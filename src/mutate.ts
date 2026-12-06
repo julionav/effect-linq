@@ -396,6 +396,7 @@ const isDirect = ({ select, row }: Scope): boolean =>
   select.limit === null &&
   select.offset === null &&
   select.lock === null &&
+  select.distinctOn === null &&
   !select.distinct;
 
 const guard = (select: Select, options: WriteOptions | undefined, operator: string): void => {

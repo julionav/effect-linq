@@ -149,6 +149,12 @@ describe("forUpdate", () => {
         .toSql(),
     ).toThrow(/distinct/);
     expect(() => jobs.forUpdate().distinct().toSql()).toThrow(/distinct/);
+    expect(() =>
+      jobs
+        .distinctBy((j) => j.kind)
+        .forUpdate()
+        .toSql(),
+    ).toThrow(/distinctBy/);
   });
 
   test("aggregates are rejected when run", async () => {
