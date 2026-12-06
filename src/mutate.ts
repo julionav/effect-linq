@@ -239,54 +239,131 @@ export const compileInsert = (
       ", ",
     ),
   ];
-  if (conflict !== undefined) {
-    statement.push(" ON CONFLICT");
-    if (conflict.target !== undefined) {
-      const keys = conflict.target.map((key) => column(table, key, "onConflict"));
-      statement.push(" (", keys.map((col) => ident(col.name)).join(", "), ")");
-    }
-    if (conflict.targetWhere !== undefined) {
-      if (conflict.target === undefined)
-        fail("onConflict: targetWhere needs the conflicting columns");
-      // the predicate of the index: its columns are not qualified
-      const row: EntitySym = { ...target, ref: (col) => ident(col.name), navs: new Map() };
-      const test = t.apply(conflict.targetWhere, [row]);
-      if (target.owner.joins.length > 0) fail("onConflict: targetWhere cannot follow a relation");
-      if (!(test.k === "const" && test.value === true)) statement.push(" WHERE ", t.bool(test));
-    }
-    if (conflict.update === undefined) {
-      statement.push(" DO NOTHING");
+  if (conflict !== undefined) statement.push(onConflict(t, source, target, cols, conflict));
+  return finish(t, statement, target, returning, single);
+};
+
+/**
+ * `INSERT INTO table (…) SELECT …`: the rows of a query projected to the
+ * table's columns, in one statement. `generated` are values for columns the
+ * application fills in on insert (`Model.DateTimeInsert`) when the projection
+ * leaves them out.
+ */
+export const compileInsertFrom = (
+  source: QuerySource,
+  rows: QuerySource,
+  conflict: Conflict | undefined,
+  returning: Returning,
+  generated: OnUpdateValues = [],
+): Plan => {
+  const table = source.table;
+  if (source.ops.length > 0) fail("insertFrom() must be called on a table, not on a query");
+  const t = new Translator();
+  const select = t.build(rows);
+  const shape = select.shape;
+  if (shape.k !== "object") {
+    return fail(
+      "insertFrom() expects a query projected to the table's columns: " +
+        "query.select((r) => ({ column: value, … }))",
+    );
+  }
+  const cols: Array<Column> = [];
+  const values: Array<Frag> = [];
+  for (const [key, sym] of shape.props) {
+    const col = column(table, key, "insertFrom()");
+    if (sym.k === "const") {
+      if (sym.value === undefined) continue;
+      cols.push(col);
+      values.push(bind(col, sym.value));
     } else {
-      if (conflict.target === undefined) fail("onConflictDoUpdate needs the conflicting columns");
-      const proposed = t.entity(table, source.rels, "excluded", target.owner, false);
-      let items: Array<Assignment>;
-      if (conflict.update.values === undefined) {
-        const keys = new Set(conflict.target);
-        items = cols
-          .filter((col) => !keys.has(col.key))
-          .map((col) => ({ col, sql: proposed.ref(col), constant: false }));
-        if (items.length === 0) fail("onConflictDoUpdate: there is no column left to update");
-      } else {
-        items = assignments(
-          t,
-          conflict.update.values,
-          [target, proposed],
-          target,
-          "onConflictDoUpdate",
-        );
-      }
-      if (target.owner.joins.length > 0) fail("onConflictDoUpdate cannot follow a to-one relation");
-      statement.push(" DO UPDATE SET ", setClause(items));
-      if (conflict.update.where !== undefined) {
-        const test = t.apply(conflict.update.where, [target, proposed]);
-        if (target.owner.joins.length > 0) {
-          fail("onConflictDoUpdate: where cannot follow a to-one relation");
-        }
-        if (!(test.k === "const" && test.value === true)) statement.push(" WHERE ", t.bool(test));
-      }
+      cols.push(col);
+      const value = t.scalar(sym);
+      values.push(value.pred && value.nullable ? ["COALESCE(", value.sql, ", FALSE)"] : value.sql);
     }
   }
-  return finish(t, statement, target, returning, single);
+  for (const [col, value] of generated) {
+    if (!cols.includes(col)) {
+      cols.push(col);
+      values.push(bind(col, value, true, true));
+    }
+  }
+  for (const col of table.columnList) {
+    if (!cols.includes(col) && !col.nullable && !col.hasDefault) {
+      fail(`insertFrom(): "${col.key}" is required by "${table.name}"; select a value for it`);
+    }
+  }
+  if (cols.length === 0) fail("insertFrom(): the projection has no columns");
+  const alias = t.alias("t");
+  const target = t.entity(table, source.rels, alias, new Select(), false);
+  const statement: Array<Frag> = [
+    "INSERT INTO ",
+    tableName(table),
+    " AS ",
+    ident(alias),
+    " (",
+    cols.map((col) => ident(col.name)).join(", "),
+    ") ",
+    t.render(select, join(values, ", ")),
+  ];
+  if (conflict !== undefined) statement.push(onConflict(t, source, target, cols, conflict));
+  return finish(t, statement, target, returning, false);
+};
+
+/** `ON CONFLICT …` of an insert; `cols` are the columns it inserts. */
+const onConflict = (
+  t: Translator,
+  source: QuerySource,
+  target: EntitySym,
+  cols: ReadonlyArray<Column>,
+  conflict: Conflict,
+): Frag => {
+  const table = source.table;
+  const statement: Array<Frag> = [" ON CONFLICT"];
+  if (conflict.target !== undefined) {
+    const keys = conflict.target.map((key) => column(table, key, "onConflict"));
+    statement.push(" (", keys.map((col) => ident(col.name)).join(", "), ")");
+  }
+  if (conflict.targetWhere !== undefined) {
+    if (conflict.target === undefined)
+      fail("onConflict: targetWhere needs the conflicting columns");
+    // the predicate of the index: its columns are not qualified
+    const row: EntitySym = { ...target, ref: (col) => ident(col.name), navs: new Map() };
+    const test = t.apply(conflict.targetWhere, [row]);
+    if (target.owner.joins.length > 0) fail("onConflict: targetWhere cannot follow a relation");
+    if (!(test.k === "const" && test.value === true)) statement.push(" WHERE ", t.bool(test));
+  }
+  if (conflict.update === undefined) {
+    statement.push(" DO NOTHING");
+  } else {
+    if (conflict.target === undefined) fail("onConflictDoUpdate needs the conflicting columns");
+    const proposed = t.entity(table, source.rels, "excluded", target.owner, false);
+    let items: Array<Assignment>;
+    if (conflict.update.values === undefined) {
+      const keys = new Set(conflict.target);
+      items = cols
+        .filter((col) => !keys.has(col.key))
+        .map((col) => ({ col, sql: proposed.ref(col), constant: false }));
+      if (items.length === 0) fail("onConflictDoUpdate: there is no column left to update");
+    } else {
+      items = assignments(
+        t,
+        conflict.update.values,
+        [target, proposed],
+        target,
+        "onConflictDoUpdate",
+      );
+    }
+    if (target.owner.joins.length > 0) fail("onConflictDoUpdate cannot follow a to-one relation");
+    statement.push(" DO UPDATE SET ", setClause(items));
+    if (conflict.update.where !== undefined) {
+      const test = t.apply(conflict.update.where, [target, proposed]);
+      if (target.owner.joins.length > 0) {
+        fail("onConflictDoUpdate: where cannot follow a to-one relation");
+      }
+      if (!(test.k === "const" && test.value === true)) statement.push(" WHERE ", t.bool(test));
+    }
+  }
+  return statement;
 };
 
 // ------------------------------------------------------- update and delete

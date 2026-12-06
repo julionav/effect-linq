@@ -469,6 +469,14 @@ yield *
     .executeUpdate((p) => ({ views: p.views + 1n, title: `${p.author.name}: ${p.title}` }));
 yield * db.posts.where((p) => p.createdAt < cutoff).executeDelete();
 
+// insert the rows of a query: INSERT INTO … SELECT …
+yield *
+  db.archive
+    .insertFrom(
+      db.orders.where((o) => o.closed).select((o) => ({ orderId: o.id, total: o.total * 2 })),
+    )
+    .onConflictDoNothing("orderId");
+
 // upsert
 yield *
   db.stock
@@ -492,6 +500,11 @@ yield *
   conditions on relations and `forUpdate()` become a subquery on the primary key.
 - **No accidental full-table writes.** A statement that nothing narrows (no condition left after
   folding, no paging, no inner join) is rejected; pass `{ unfiltered: true }` to mean it.
+- **`insertFrom(query)`** inserts what a query selects, in one statement. The query is projected
+  to the table's columns (`select((r) => ({ column: value, … }))`, checked by the type checker);
+  columns it leaves out take their database default, or the value the model generates on insert
+  (`Model.DateTimeInsert`). It takes `onConflictDoNothing`, `onConflictDoUpdate` and
+  `returning` like `insert`.
 - **Large inserts** are split to stay under Postgres' parameter limit, inside one transaction.
 - **`onConflictDoNothing(target?, { targetWhere })`** and
   **`onConflictDoUpdate(target, values?, { targetWhere, where })`**; without `values`, the existing
@@ -805,6 +818,7 @@ Known gaps, roughly in the order they would matter:
   the projection of a left-joined query is not null for unmatched rows; a `leftJoin` condition
   cannot follow a relation.
 - **Update lambdas are checked for unknown columns when they run,** not by the type checker.
+  Neither is a column that `insertFrom` must set and its projection leaves out.
 - **Upsert options are written inline:** the build step finds the lambdas of `targetWhere` and
   `where` in an object literal written in the `onConflictDoUpdate`/`onConflictDoNothing` call,
   not in an object kept in a variable. For Postgres to match a partial index, `targetWhere`

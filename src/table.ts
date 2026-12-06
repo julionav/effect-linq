@@ -75,6 +75,11 @@ export interface ModelInfo {
     readonly col: Column;
     readonly make: Effect.Effect<unknown, Schema.SchemaError>;
   }>;
+  /** Columns the application fills in on insert, such as `Model.DateTimeInsert`, with their value. */
+  readonly onInsert?: ReadonlyArray<{
+    readonly col: Column;
+    readonly make: Effect.Effect<unknown, Schema.SchemaError>;
+  }>;
   /** columns the application may not set in an update */
   readonly notUpdatable: ReadonlySet<string>;
 }

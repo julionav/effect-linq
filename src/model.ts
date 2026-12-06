@@ -413,17 +413,27 @@ export const dbContext = <const Es extends Entities>(
       version: version as never,
     });
 
-    const onUpdate: Array<ModelInfo["onUpdate"][number]> = [];
-    for (const field of Object.keys(updateFields)) {
-      const col = base.columns[field];
-      if (col === undefined) continue;
-      // a field with a constructor default in the update variant is refreshed on every update
-      const single = Schema.Struct({ value: updateFields[field]! }) as any;
-      const makeValue = Effect.map(asSchemaError(single.makeEffect({})), (made: any) => made.value);
-      if (Exit.isSuccess(Effect.runSyncExit(makeValue as Effect.Effect<unknown, unknown>))) {
-        onUpdate.push({ col, make: makeValue as never });
+    // a field with a constructor default in a variant is filled in by the application
+    const madeBy = (variant: Record<string, Schema.Top>) => {
+      const out: Array<ModelInfo["onUpdate"][number]> = [];
+      for (const field of Object.keys(variant)) {
+        const col = base.columns[field];
+        if (col === undefined) continue;
+        const single = Schema.Struct({ value: variant[field]! }) as any;
+        const makeValue = Effect.map(
+          asSchemaError(single.makeEffect({})),
+          (made: any) => made.value,
+        );
+        if (Exit.isSuccess(Effect.runSyncExit(makeValue as Effect.Effect<unknown, unknown>))) {
+          out.push({ col, make: makeValue as never });
+        }
       }
-    }
+      return out;
+    };
+    // refreshed on every update
+    const onUpdate = madeBy(updateFields);
+    // set on insert, when an insertFrom does not select a value
+    const onInsert = model.insert === undefined ? [] : madeBy(insertFields);
     const info: ModelInfo = {
       proto: model.prototype,
       makeInsert: (input) =>
@@ -431,6 +441,7 @@ export const dbContext = <const Es extends Entities>(
           ? asSchemaError(model.insert.makeEffect(input))
           : Effect.succeed(input as Record<string, unknown>),
       onUpdate,
+      onInsert,
       notUpdatable: new Set(Object.keys(fields).filter((field) => !(field in updateFields))),
     };
 

@@ -6,6 +6,7 @@ import { type Quote, QuoteSymbol } from "./ir.ts";
 import {
   compileDelete,
   compileInsert,
+  compileInsertFrom,
   compileUpdate,
   type Conflict,
   insertBatchSize,
@@ -423,6 +424,35 @@ const insertRows = (
   return mutation(source.client, compile, run);
 };
 
+/** `onConflictDoNothing` and `onConflictDoUpdate` of an insert. */
+const conflictMethods = (conflicting: (conflict: Conflict) => unknown) => {
+  const target = (keys: string | ReadonlyArray<string> | undefined) =>
+    keys === undefined ? undefined : typeof keys === "string" ? [keys] : keys;
+  const targetWhere = (options: ConflictTargetOptions<any> | undefined) =>
+    options?.targetWhere === undefined ? undefined : lambda(options.targetWhere, "targetWhere");
+  return {
+    onConflictDoNothing: (
+      keys?: string | ReadonlyArray<string>,
+      options?: ConflictTargetOptions<any>,
+    ) =>
+      conflicting({ target: target(keys), update: undefined, targetWhere: targetWhere(options) }),
+    onConflictDoUpdate: (
+      keys: string | ReadonlyArray<string>,
+      set?: unknown,
+      options?: ConflictUpdateOptions<any>,
+    ) =>
+      conflicting({
+        target: target(keys),
+        update: {
+          values: set === undefined ? undefined : values(set, "onConflictDoUpdate"),
+          where:
+            options?.where === undefined ? undefined : lambda(options.where, "onConflictDoUpdate"),
+        },
+        targetWhere: targetWhere(options),
+      }),
+  };
+};
+
 /**
  * An immutable, composable query. Nothing runs until it is yielded (or one of
  * the terminal operators is).
@@ -701,34 +731,48 @@ export class Query<T, W = never, Env = SqlClient> implements QuerySource, Operat
   insert(input: unknown): any {
     const single = !Array.isArray(input);
     const rows: ReadonlyArray<unknown> = single ? [input] : (input as ReadonlyArray<unknown>);
-    const conflicting = (conflict: Conflict) => insertRows(this, rows, conflict, false);
-    const target = (keys: string | ReadonlyArray<string> | undefined) =>
-      keys === undefined ? undefined : typeof keys === "string" ? [keys] : keys;
-    const targetWhere = (options: ConflictTargetOptions<any> | undefined) =>
-      options?.targetWhere === undefined ? undefined : lambda(options.targetWhere, "targetWhere");
-    return Object.assign(insertRows(this, rows, undefined, single), {
-      onConflictDoNothing: (
-        keys?: string | ReadonlyArray<string>,
-        options?: ConflictTargetOptions<any>,
-      ) =>
-        conflicting({ target: target(keys), update: undefined, targetWhere: targetWhere(options) }),
-      onConflictDoUpdate: (
-        keys: string | ReadonlyArray<string>,
-        set?: unknown,
-        options?: ConflictUpdateOptions<any>,
-      ) =>
-        conflicting({
-          target: target(keys),
-          update: {
-            values: set === undefined ? undefined : values(set, "onConflictDoUpdate"),
-            where:
-              options?.where === undefined
-                ? undefined
-                : lambda(options.where, "onConflictDoUpdate"),
-          },
-          targetWhere: targetWhere(options),
-        }),
-    });
+    return Object.assign(
+      insertRows(this, rows, undefined, single),
+      conflictMethods((conflict) => insertRows(this, rows, conflict, false)),
+    );
+  }
+
+  /**
+   * Inserts the rows of a query, in one statement: `INSERT INTO … SELECT …`.
+   * The query is projected to this table's columns; columns it leaves out
+   * take their default, or the value the model generates on insert.
+   *
+   * ```ts
+   * yield* db.archive
+   *   .insertFrom(db.orders.where((o) => o.closed).select((o) => ({ orderId: o.id, total: o.total })))
+   *   .onConflictDoNothing("orderId")
+   * ```
+   */
+  insertFrom<R extends Partial<InsertOf<W>>>(
+    rows: Query<R & { readonly [K in Exclude<keyof R, keyof InsertOf<W>>]: never }, any, any>,
+  ): Insert<T, W, Env> {
+    const source = rows as QuerySource;
+    const statement = (conflict: Conflict | undefined): any => {
+      const generated = this.table.model?.onInsert ?? [];
+      if (generated.length === 0) {
+        return mutation(this.client, (returning) =>
+          compileInsertFrom(this, source, conflict, returning),
+        );
+      }
+      const fresh = Effect.forEach(generated, ({ col, make }) =>
+        Effect.map(make, (value) => [col, value] as const),
+      );
+      return mutation(
+        this.client,
+        (returning) =>
+          compileInsertFrom(this, source, conflict, returning, Effect.runSync(fresh) as never),
+        (returning) =>
+          Effect.flatMap(fresh, (extra) =>
+            runPlan(() => compileInsertFrom(this, source, conflict, returning, extra)),
+          ),
+      );
+    };
+    return Object.assign(statement(undefined), conflictMethods(statement));
   }
 
   /**
