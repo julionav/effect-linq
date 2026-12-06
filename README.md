@@ -29,7 +29,8 @@ const rows = yield * query;
 Writes come in two styles: explicit statements (`insert`, `executeUpdate`, `executeDelete`), and
 opt-in [change tracking](#change-tracking) through a session (`load`, assign, `saveChanges`).
 
-Status: early (0.x), published to npm as `@blitz/effect-linq`. Postgres only.
+Status: early (0.x), published to npm as `@blitz/effect-linq`. Postgres only. What changed in each
+release is in [CHANGELOG.md](CHANGELOG.md).
 See [Benchmarks](#benchmarks), [What is proven](#what-is-proven) and [Limitations](#limitations).
 
 ## Setup
@@ -698,7 +699,7 @@ The translation follows JavaScript, not SQL, wherever the two differ and it is p
 
 ## What is proven
 
-Run `vp test` (needs Postgres, see below). 338 tests:
+Run `vp test` (needs Postgres, see below). 364 tests:
 
 - **Differential** (`tests/differential.test.ts`): 140 expressions each run twice over the same 300
   rows, in Postgres and as the original JavaScript function, and must agree. This is what backs
@@ -720,7 +721,11 @@ Run `vp test` (needs Postgres, see below). 338 tests:
   through the Node loader hook, by Bun with its plugin preloaded, and from a `Bun.build` bundle,
   must print the same output.
 - **JSON paths** (`tests/json.test.ts`): typed and untyped paths into `jsonb` and `json` columns,
-  nulls and missing keys, array elements, grouping and ordering by a path.
+  nulls and missing keys, array elements, grouping and ordering by a path; JSON writes of
+  `Schema.Json` and `Schema.Unknown` columns; `Sql.jsonContains` and `Sql.jsonHasKey`.
+- **Locks, upserts, insertFrom** (`tests/lock.test.ts`, `tests/upsert.test.ts`,
+  `tests/insert-from.test.ts`): pinned lock clauses, two concurrent `SKIP LOCKED` claims that
+  never take the same job, partial unique indexes and conditional updates, `INSERT … SELECT`.
 - **Compiler and types** (`tests/compiler.test.ts`, `tests/types.test.ts`).
 - **Model** (`tests/model.test.ts`, `tests/models.ts`): `Model.Class` entities configured with the
   builder; two generations of migrations generated from the model and run by `PgMigrator`; the
