@@ -48,13 +48,18 @@ export const sameScope = (a: FilterScope, b: FilterScope): boolean => {
   const keys = Object.keys(a);
   return (
     keys.length === Object.keys(b).length &&
-    keys.every((key) => key in b && Object.is(a[key], b[key]))
+    keys.every((key) => Object.hasOwn(b, key) && Object.is(a[key], b[key]))
   );
 };
 
 /** The parameter `name`, or a defect saying how to bind it. */
 export const parameter = (table: AnyTable, scope: FilterScope, name: string): unknown => {
-  if (scope === undefined || scope === "off" || !(name in scope) || scope[name] === undefined) {
+  if (
+    scope === undefined ||
+    scope === "off" ||
+    !Object.hasOwn(scope, name) ||
+    scope[name] === undefined
+  ) {
     return fail(
       `"${table.name}" has the query filter "${name}", but this context was bound without ` +
         `its parameter. Bind it with on(client, { filters: { ${name}: … } }), or with ` +
@@ -64,7 +69,7 @@ export const parameter = (table: AnyTable, scope: FilterScope, name: string): un
   return scope[name];
 };
 
-/** The columns `scopedBy` fills in, with the value they take under `scope`. */
+/** Validate every filter and return the values to write to `scopedBy` columns. */
 export const scopedColumns = (
   table: AnyTable,
   scope: FilterScope,
@@ -72,8 +77,9 @@ export const scopedColumns = (
   if (scope === "off") return [];
   const out: Array<readonly [Column, unknown]> = [];
   for (const filter of table.filters ?? []) {
+    const value = parameter(table, scope, filter.name);
     if (filter.column !== undefined) {
-      out.push([filter.column, parameter(table, scope, filter.name)]);
+      out.push([filter.column, value]);
     }
   }
   return out;

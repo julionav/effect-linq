@@ -497,9 +497,12 @@ export class Translator {
   materialize: Materializer | undefined = undefined;
   /** the query filter parameters of the statement being compiled */
   readonly scope: FilterScope;
+  /** the binding shared by all explicitly scoped sources in this statement */
+  private boundScope: FilterScope;
 
   constructor(scope?: FilterScope) {
     this.scope = scope;
+    this.boundScope = scope;
   }
 
   alias(prefix: string): string {
@@ -551,12 +554,13 @@ export class Translator {
   private scopeOf(source: QuerySource): FilterScope {
     const own = source.scope;
     if (own === undefined) return this.scope;
-    if (this.scope !== undefined && !sameScope(own, this.scope)) {
+    if (this.boundScope !== undefined && !sameScope(own, this.boundScope)) {
       fail(
         "a query of a context bound with other query filter parameters was used inside this " +
           "one; build both from the same bound context",
       );
     }
+    this.boundScope = own;
     return own;
   }
 

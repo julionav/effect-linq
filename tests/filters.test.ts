@@ -392,6 +392,20 @@ describe("query filters: writes", () => {
     );
   });
 
+  test("every insert into a filtered table requires a destination scope", async () => {
+    const row = { orgId: "a", projectId: ids.a1, tagId: 1, title: "new pin" };
+    const missingFilter = /"f_pins" has the query filter "org".*without its parameter/;
+    expect(await defect(({ none }) => none.pins.insert(row))).toMatch(missingFilter);
+    expect(
+      await defect(({ none }) => Effect.sync(() => none.session().add(none.pins, row))),
+    ).toMatch(missingFilter);
+    expect(
+      await defect(({ none, off }) =>
+        none.pins.insertFrom(off.tags.select((tag) => ({ ...row, tagId: tag.id }))),
+      ),
+    ).toMatch(missingFilter);
+  });
+
   test("insertFrom reads the filtered source and fills in the scoped column", async () => {
     await withDb(({ A, B }) =>
       Effect.gen(function* () {
@@ -597,6 +611,33 @@ describe("query filters: fail closed", () => {
 describe("query filters: SQL", () => {
   // toSql needs no connection
   const A = FilterDb.on({} as SqlClient, { filters: { org: "a" } });
+  const B = FilterDb.on({} as SqlClient, { filters: { org: "b" } });
+
+  test("an unbound root can join multiple bound sources only in the same scope", () => {
+    const joined = model.tags.join(
+      A.pins,
+      (tag, pin) => tag.id === pin.tagId,
+      (_tag, pin) => pin,
+    );
+    expect(
+      joined
+        .join(
+          A.projects,
+          (pin, project) => pin.projectId === project.id,
+          (pin) => pin,
+        )
+        .toSql().params,
+    ).toEqual(["a", "a"]);
+    expect(() =>
+      joined
+        .join(
+          B.projects,
+          (pin, project) => pin.projectId === project.id,
+          (pin) => pin,
+        )
+        .toSql(),
+    ).toThrow(/other query filter parameters/);
+  });
 
   test("a root query", () => {
     expect(
