@@ -272,7 +272,7 @@ export const compileInsertFrom = (
 ): Plan => {
   const table = source.table;
   if (source.ops.length > 0) fail("insertFrom() must be called on a table, not on a query");
-  const t = new Translator(source.scope ?? rows.scope);
+  const t = new Translator(source.scope);
   const select = t.build(rows);
   const shape = select.shape;
   if (shape.k !== "object") {
