@@ -2034,12 +2034,13 @@ export class Translator {
     const first = args[0];
     if (first === undefined) return undefined;
     if ((name === "map" || name === "filter" || name === "flatMap") && first.k === "lambda") {
-      return constant(
-        values[name]((value, index) => {
-          const result = this.apply(first.fn, [constant(value), constant(index), constant(values)]);
-          return arrayValue(result, name);
-        }),
-      );
+      const evaluate = (value: unknown, index: number) => {
+        const result = this.apply(first.fn, [constant(value), constant(index), constant(values)]);
+        return arrayValue(result, name);
+      };
+      if (name === "map") return constant(values.map(evaluate));
+      if (name === "filter") return constant(values.filter(evaluate));
+      return constant(values.flatMap(evaluate));
     }
     if (name === "includes" && first.k !== "const" && first.k !== "lambda") {
       const present = values.filter((value) => value !== null && value !== undefined);
