@@ -1,6 +1,7 @@
 import { type Effect, Schema } from "effect";
 import type { Model } from "effect/schema";
 import { fail } from "./errors.ts";
+import type { QueryFilter } from "./filters.ts";
 
 /** How a value behaves in JavaScript; drives operator translation. */
 export type JsType =
@@ -60,6 +61,8 @@ export interface Table<
   readonly model?: ModelInfo | undefined;
   /** what the database needs to know to create the table, see `Migrations` */
   readonly ddl?: TableDdl | undefined;
+  /** query filters every query of a bound context applies, see `hasQueryFilter` */
+  readonly filters?: ReadonlyArray<QueryFilter> | undefined;
 }
 
 /** What a table declared from a `Model.Class` knows beyond its columns. */
@@ -113,13 +116,22 @@ export interface TableDdl {
 }
 
 /** A table declared from a `Model.Class`: rows are instances, and writes follow its variants. */
-export interface ModelTable<Name extends string, M extends Model.Any> extends Table<
-  Name,
-  M["fields"] & Fields,
-  never
-> {
+export interface ModelTable<
+  Name extends string,
+  M extends Model.Any,
+  Scoped extends string = never,
+> extends Table<Name, M["fields"] & Fields, never> {
   readonly "~model"?: M;
+  /** phantom: the columns `scopedBy` fills in on insert */
+  readonly "~scoped"?: Scoped;
 }
+
+type ScopedOf<T> = T extends { readonly "~scoped"?: infer S } ? Extract<S, string> : never;
+
+/** `I` with the columns a query filter fills in made optional. */
+type WithScoped<I, S extends PropertyKey> = [S] extends [never]
+  ? I
+  : Omit<I, S & keyof I> & Partial<Pick<I, S & keyof I>>;
 
 export type AnyTable = Table<string, any, any>;
 
@@ -145,7 +157,7 @@ type OptionalOnInsert<F extends Fields, D> = {
 export type InsertOf<T> = [ModelOf<T>] extends [never]
   ? PlainInsertOf<T>
   : ModelOf<T> extends { readonly insert: { readonly "~type.make.in": infer I } }
-    ? I
+    ? WithScoped<I, ScopedOf<T>>
     : never;
 
 type PlainInsertOf<T> =

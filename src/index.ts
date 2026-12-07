@@ -34,6 +34,7 @@ export {
 export * as Migrations from "./migrations.ts";
 export {
   bindContext,
+  type BindOptions,
   type BoundContext,
   type ContextModel,
   type ContextService,

@@ -76,6 +76,7 @@ export const DEFAULT_METHODS: ReadonlyArray<string> = [
   "hasOne",
   "hasOptional",
   "hasMany",
+  "hasQueryFilter",
   "executeUpdate",
   "returning",
   "onConflictDoUpdate",

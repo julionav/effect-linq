@@ -268,6 +268,51 @@ const handle = (client: SqlClient) =>
   );
 ```
 
+### Query filters
+
+A query filter (EF Core's `HasQueryFilter`) is a condition an entity declares once, with a named
+parameter, so that code cannot forget it: a multi-tenant app declares the tenant predicate on each
+tenant table and binds the tenant per request.
+
+```ts
+export class AppDb extends DbContext.Service<AppDb>()("app/AppDb", {
+  orgs: entity(Org),
+  // the condition, written as a lambda over the row and the parameters
+  pins: entity(Pin, (e) =>
+    e.hasQueryFilter("org", (p, { org }: { org: string }) => p.orgId === org),
+  ),
+  // the same equality, and the column is filled in from the parameter on insert
+  projects: entity(Project, (e) =>
+    e.scopedBy("org", "orgId").hasMany("pins", () => Pin, { foreignKey: "projectId" }),
+  ),
+}) {}
+
+const db = AppDb.on(client, { filters: { org: orgId } }); // or bindContext(AppDb.model, client, options)
+yield * db.pins; // WHERE "org_id" = $1
+yield * db.projects.insert({ name: "Docs" }); // org_id = orgId
+const admin = AppDb.on(client, { filters: "off" }); // every row: privileged code only
+```
+
+A context bound with the parameter applies the filter wherever the table is read or written:
+root queries, `join` and `leftJoin` (in the ON clause), subqueries and `asMany`, `hasMany`
+navigation, `include`, `selectMany`, `union`, aggregates, `forUpdate`, `executeUpdate` and
+`executeDelete` (also through joins and paging), the source query of `insertFrom`, the
+`DO UPDATE` of an upsert (a conflicting row of another tenant is left as it is), and sessions
+(`load`, `find`, and the `UPDATE`/`DELETE` of `saveChanges`). A to-one relation whose row the filter
+hides reads as absent (`null`). A query of the unbound `AppDb.model` used inside a bound one takes
+the bound one's parameters; queries of contexts bound with different parameters cannot be mixed.
+
+It **fails closed**: a context bound without a filter's parameter (`AppDb.on(client)`, the
+`AppDb.layer` service, or `AppDb.model` run on its own) cannot read or write a filtered table: the
+query dies with a `LinqError` that says how to bind it. `{ filters: "off" }` is the only way to
+see every row, and there is no per-query `ignoreQueryFilters()`. For a service of privileged code,
+`AppDb.layerWith({ filters: "off" })` (or `{ filters: { org } }`) is the layer bound with them.
+
+`scopedBy` columns are written from the parameter: `insert`, upserts, `insertFrom` and
+`session.add` fill them in (the insert type makes them optional), a different value is a
+defect, and `executeUpdate` or a saved session cannot change them. The filter does not count
+as a condition for `executeUpdate`/`executeDelete`'s every-row guard.
+
 ### Migrations
 
 Migrations are optional. Queries, writes and change tracking only read the entity configuration,
@@ -845,6 +890,11 @@ Known gaps, roughly in the order they would matter:
   is a bind parameter, and Postgres cannot prove a predicate with a parameter implies the index's.
 - **`union` and `concat`** cannot combine projections with collections or `include`d relations,
   and `union` needs comparable values (a `json` column, unlike `jsonb`, has no equality).
+- **Query filters** use only the row's own columns (not relations), and their parameters are not
+  type-checked at `on(client, { filters })` (unknown names are rejected when binding). A
+  `hasQueryFilter` that is not `scopedBy` does not check the values an insert writes, and a row
+  of another tenant can still be referenced by a foreign key: the filter hides it, the database
+  does not forbid it. Row-level security remains the defense in depth.
 - **Row locks** cannot name other tables (`FOR UPDATE OF` is always the query's own table) and
   cannot be used inside a lambda.
 - **`include` is one level**, by name. For filtered or nested loading, use `select`.

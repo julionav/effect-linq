@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0
+
+- **Query filters:** `entity(Pin, (e) => e.hasQueryFilter("org", (p, { org }) => p.orgId === org))`
+  and the shorthand `e.scopedBy("org", "orgId")`, which also fills the column in on insert.
+  A context bound with `on(client, { filters: { org } })` (or `bindContext(model, client,
+  options)`, or `AppDb.layerWith(options)`) applies them to every reference of the table: root
+  queries, joins, subqueries, `hasMany`/`hasOne` navigation, `union`, aggregates, `forUpdate`,
+  `executeUpdate`/`executeDelete`, `insertFrom` sources, upserts and sessions. A context bound
+  without a filter's parameter fails closed (the query dies); `{ filters: "off" }` is the
+  explicit unfiltered context.
+
 ## 0.3.0
 
 - **`AppDb.on(client)`**, `AppDb.model.on(client)` and `bindContext(model, client)`: the context

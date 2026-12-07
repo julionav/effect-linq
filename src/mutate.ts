@@ -4,6 +4,7 @@
  * described by the same queries (and the same lambdas) that read them.
  */
 import { fail } from "./errors.ts";
+import { checkScoped, fillScoped, scopedColumns } from "./filters.ts";
 import { compileFrag, type Frag, ident, join, Param } from "./sql.ts";
 import type { AnyTable, Column } from "./table.ts";
 import {
@@ -97,8 +98,19 @@ const assignments = (
   }
   const out: Array<Assignment> = [];
   const model = target.table.model;
+  const scoped = new Map(scopedColumns(target.table, t.scope));
   for (const [key, sym] of entries) {
     const col = column(target.table, key, operator);
+    // a row may not be moved out of the query filter's scope
+    if (scoped.has(col) && !(sym.k === "const" && sym.value === undefined)) {
+      if (sym.k !== "const") {
+        return fail(
+          `${operator}: "${target.table.name}.${key}" is scoped by a query filter; ` +
+            "it can only be set to the filter's parameter",
+        );
+      }
+      checkScoped(target.table, col, sym.value, scoped.get(col), operator);
+    }
     if (model?.notUpdatable.has(key) && !(sym.k === "const" && sym.value === undefined)) {
       fail(`${operator}: "${key}" cannot be updated (it is not in the model's update variant)`);
     }
@@ -191,6 +203,8 @@ export const compileInsert = (
 ): Plan => {
   const table = source.table;
   if (source.ops.length > 0) fail("insert() must be called on a table, not on a query");
+  // the columns a query filter scopes take the filter's parameter
+  rows = rows.map((row) => fillScoped(table, source.scope, row, "insert()"));
   const used = new Set<Column>();
   for (const row of rows) {
     if (typeof row !== "object" || row === null) return fail("insert() expects objects");
@@ -210,7 +224,7 @@ export const compileInsert = (
   // every statement needs a column list; DEFAULT fills in what is left out
   const cols =
     used.size === 0 ? [table.columnList[0]!] : table.columnList.filter((c) => used.has(c));
-  const t = new Translator();
+  const t = new Translator(source.scope);
   const alias = t.alias("t");
   const target = t.entity(table, source.rels, alias, new Select(), false);
   const statement: Array<Frag> = [
@@ -258,7 +272,7 @@ export const compileInsertFrom = (
 ): Plan => {
   const table = source.table;
   if (source.ops.length > 0) fail("insertFrom() must be called on a table, not on a query");
-  const t = new Translator();
+  const t = new Translator(source.scope);
   const select = t.build(rows);
   const shape = select.shape;
   if (shape.k !== "object") {
@@ -280,6 +294,23 @@ export const compileInsertFrom = (
       const value = t.scalar(sym);
       values.push(value.pred && value.nullable ? ["COALESCE(", value.sql, ", FALSE)"] : value.sql);
     }
+  }
+  // the columns a query filter scopes take the filter's parameter
+  for (const [col, value] of scopedColumns(table, t.scope)) {
+    const at = cols.indexOf(col);
+    if (at < 0) {
+      cols.push(col);
+      values.push(bind(col, value));
+      continue;
+    }
+    const sym = shape.props.get(col.key)!;
+    if (sym.k !== "const") {
+      return fail(
+        `insertFrom(): "${table.name}.${col.key}" is scoped by a query filter and filled in ` +
+          "from its parameter; leave it out of the projection",
+      );
+    }
+    checkScoped(table, col, sym.value, value, "insertFrom()");
   }
   for (const [col, value] of generated) {
     if (!cols.includes(col)) {
@@ -355,13 +386,17 @@ const onConflict = (
     }
     if (target.owner.joins.length > 0) fail("onConflictDoUpdate cannot follow a to-one relation");
     statement.push(" DO UPDATE SET ", setClause(items));
+    const where: Array<Frag> = [];
     if (conflict.update.where !== undefined) {
       const test = t.apply(conflict.update.where, [target, proposed]);
       if (target.owner.joins.length > 0) {
         fail("onConflictDoUpdate: where cannot follow a to-one relation");
       }
-      if (!(test.k === "const" && test.value === true)) statement.push(" WHERE ", t.bool(test));
+      if (!(test.k === "const" && test.value === true)) where.push(t.bool(test));
     }
+    // a conflicting row the query filters hide is left as it is
+    where.push(...t.filters(target));
+    if (where.length > 0) statement.push(" WHERE ", join(where, " AND "));
   }
   return statement;
 };
@@ -375,7 +410,7 @@ interface Scope {
 }
 
 const scope = (source: QuerySource, operator: string): Scope => {
-  const t = new Translator();
+  const t = new Translator(source.scope);
   const select = t.build(source);
   const row = select.shape;
   if (row.k !== "entity" || row.table !== source.table || row.nullable) {
@@ -402,8 +437,9 @@ const isDirect = ({ select, row }: Scope): boolean =>
 const guard = (select: Select, options: WriteOptions | undefined, operator: string): void => {
   // A LEFT JOIN (a to-one relation that was navigated) removes no rows, and
   // neither does DISTINCT or an ORDER BY: only these narrow the statement.
+  // the query filters do not count: they narrow every statement the same way
   const narrowed =
-    select.where.length > 0 ||
+    select.where.length > select.filtered ||
     select.having.length > 0 ||
     select.limit !== null ||
     select.offset !== null ||
