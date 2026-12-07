@@ -622,6 +622,10 @@ yield *
 //   DO UPDATE SET "at" = "excluded"."at", … WHERE ("t0"."at" < "excluded"."at")
 ```
 
+Use `targetWhere: (row) => row.status === Sql.literal("pending")` when the partial index
+compares to that string. PostgreSQL's generic plan needs the string in the predicate to infer
+the index. Use regular bind parameters for request values.
+
 - The names `executeUpdate` / `executeDelete` (as in EF Core) are deliberate: the build step finds
   query lambdas by method name, and `update` is too common a name elsewhere (`Ref.update`).
 

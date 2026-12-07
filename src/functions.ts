@@ -45,6 +45,26 @@ export const now = define<() => Date>(() => ({
 }));
 
 /**
+ * An inline PostgreSQL string literal for predicates that must match a partial index.
+ * Use ordinary bound values in other query predicates.
+ */
+export const literal = define<<S extends string>(value: S) => S>((_, args) => {
+  const arg = args[0];
+  if (args.length !== 1 || arg?.k !== "const" || typeof arg.value !== "string") {
+    throw new LinqError("Sql.literal expects a string constant");
+  }
+  if (arg.value.includes("\0")) {
+    throw new LinqError("Sql.literal cannot contain a NUL character");
+  }
+  return {
+    k: "scalar",
+    sql: `E'${arg.value.replaceAll("\\", "\\\\").replaceAll("'", "''")}'`,
+    type: "string",
+    nullable: false,
+  };
+});
+
+/**
  * Declares a SQL function so it can be called inside query lambdas.
  *
  * ```ts

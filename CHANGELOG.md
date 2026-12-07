@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.2
+
+- `Sql.literal(value)` renders an escaped PostgreSQL string literal in a query lambda.
+  It lets `targetWhere` match a partial index whose predicate contains a string, even
+  when PostgreSQL uses a generic query plan. Ordinary string values remain bound.
+
 ## 0.4.1
 
 Two fixes of values inside a lambda that do not depend on the row. Both were computed in

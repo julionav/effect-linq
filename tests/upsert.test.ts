@@ -4,7 +4,7 @@ import { Effect, Layer, Redacted, Schema } from "effect";
 import { Model } from "effect/schema";
 import { SqlClient } from "effect/sql/SqlClient";
 import { beforeEach, describe, expect, test } from "vite-plus/test";
-import { DbContext, entity } from "../src/index.ts";
+import { DbContext, entity, Sql } from "../src/index.ts";
 import { DATABASE_URL } from "./global-setup.ts";
 
 class Position extends Model.Class<Position>("Position")({
@@ -107,6 +107,37 @@ describe("conditional upserts", () => {
     );
     expect(skipped).toBe(0);
     expect(await live("a")).toEqual([{ at: 5, x: 50 }]);
+  });
+
+  test("a string literal in a conflict predicate matches the index in a generic plan", async () => {
+    const device = "plan\\name's";
+    const insert = positions
+      .insert({ device, at: 1, x: 60, retired: false })
+      .onConflictDoNothing("x", { targetWhere: (p) => p.device === Sql.literal(device) });
+    const { sql: text, params } = insert.toSql();
+    expect(text).toContain(String.raw`WHERE ("device" = E'plan\\name''s') DO NOTHING`);
+    expect(params).toEqual([device, 1, 60, false]);
+
+    await run(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient;
+        const db = yield* UpsertDb;
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql.unsafe("SET LOCAL plan_cache_mode = force_generic_plan");
+            yield* sql.unsafe(
+              String.raw`CREATE UNIQUE INDEX u_positions_tagged ON u_positions (x) WHERE device = E'plan\\name''s'`,
+            );
+            const upsert = (at: number) =>
+              db.positions
+                .insert({ device, at, x: 60, retired: true })
+                .onConflictDoNothing("x", { targetWhere: (p) => p.device === Sql.literal(device) });
+            expect(yield* upsert(1)).toBe(1);
+            expect(yield* upsert(2)).toBe(0);
+          }),
+        );
+      }),
+    );
   });
 
   test("the existing row is updated only when the condition holds", async () => {
