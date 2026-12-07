@@ -2025,7 +2025,7 @@ export class Translator {
     }
   }
 
-  /** Methods of a captured JavaScript array whose arguments depend on the row. */
+  /** Methods of a JavaScript array with arguments lowered to query expressions. */
   private arrayCall(
     values: ReadonlyArray<unknown>,
     name: string,
@@ -2033,6 +2033,14 @@ export class Translator {
   ): Sym | undefined {
     const first = args[0];
     if (first === undefined) return undefined;
+    if ((name === "map" || name === "filter" || name === "flatMap") && first.k === "lambda") {
+      return constant(
+        values[name]((value, index) => {
+          const result = this.apply(first.fn, [constant(value), constant(index), constant(values)]);
+          return arrayValue(result, name);
+        }),
+      );
+    }
     if (name === "includes" && first.k !== "const" && first.k !== "lambda") {
       const present = values.filter((value) => value !== null && value !== undefined);
       // as in JavaScript, a list that holds null includes a null value
@@ -2515,6 +2523,12 @@ export class Translator {
     return fail(`.${name}() cannot be translated to SQL`);
   }
 }
+
+const arrayValue = (sym: Sym, method: string): unknown => {
+  if (sym.k === "const") return sym.value;
+  if (sym.k === "tuple") return sym.items.map((item) => arrayValue(item, method));
+  return fail(`.${method}() on a JavaScript array needs a callback that returns JavaScript values`);
+};
 
 const isPlainConst = (sym: Sym): boolean => sym.k === "const";
 

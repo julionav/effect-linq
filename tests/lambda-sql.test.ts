@@ -30,6 +30,10 @@ const clockTimestamp = Sql.fn<[], Date>("clock_timestamp", "date");
 /** the database's clock in milliseconds: a module-level helper the build step picks up */
 const dbMillis = () => datePart("epoch", clockTimestamp()) * 1000;
 
+const doubleIds = (ids: number[]) => ids.map((id) => id * 2);
+const expandIds = (ids: number[]) =>
+  ids.filter((_id, index) => index > 0).flatMap((id) => [id, id + 1]);
+
 const Pg = PgClient.layer({ url: Redacted.make(DATABASE_URL) });
 
 const contexts = Effect.gen(function* () {
@@ -83,6 +87,18 @@ const users = (rows: ReadonlyArray<{ readonly userId: string }>) =>
   rows.map((row) => row.userId).sort();
 
 describe("a query inside a lambda that does not depend on the row", () => {
+  test("quoted helpers can compute values from captured JavaScript arrays", async () => {
+    await withDb(({ off }) =>
+      Effect.gen(function* () {
+        const ids = [1, 2];
+        const doubled = off.bindings.where((row) => doubleIds(ids).includes(row.id));
+        const expanded = off.bindings.where((row) => expandIds(ids).includes(row.id));
+        expect(yield* doubled.orderBy((row) => row.id).select((row) => row.id)).toEqual([2, 4]);
+        expect(yield* expanded.orderBy((row) => row.id).select((row) => row.id)).toEqual([2, 3]);
+      }),
+    );
+  });
+
   test("`!q.any(pred)` is NOT EXISTS, with the query filter, in an executeUpdate", async () => {
     await withDb(({ A }) =>
       Effect.gen(function* () {
