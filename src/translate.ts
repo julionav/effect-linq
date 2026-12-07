@@ -671,15 +671,22 @@ export class Translator {
           const compiled = compileFrag(frag);
           return `${compiled.sql}\u0000${JSON.stringify(compiled.params, jsonSafe)}`;
         };
-        const keyText = new Set(keys.map(text));
-        const leading = select.orderBy.slice(0, keys.length).map((order) => text(order.sql));
-        if (!(leading.length === keyText.size && leading.every((sql) => keyText.has(sql)))) {
+        const byText = new Map(keys.map((sql) => [text(sql), sql]));
+        const leading = select.orderBy.slice(0, byText.size);
+        const orderedKeys = new Set(leading.map((order) => text(order.sql)));
+        if (orderedKeys.size === byText.size && [...orderedKeys].every((key) => byText.has(key))) {
+          // The expressions must share their parameter placeholders as well as their values.
           select.orderBy = [
-            ...keys.map((sql) => ({ sql, desc: false })),
-            ...select.orderBy.filter((order) => !keyText.has(text(order.sql))),
+            ...leading.map((order) => ({ ...order, sql: byText.get(text(order.sql))! })),
+            ...select.orderBy.slice(leading.length),
+          ];
+        } else {
+          select.orderBy = [
+            ...Array.from(byText.values(), (sql) => ({ sql, desc: false })),
+            ...select.orderBy.filter((order) => !byText.has(text(order.sql))),
           ];
         }
-        select.distinctOn = keys;
+        select.distinctOn = [...byText.values()];
         return;
       }
       case "union": {
@@ -787,8 +794,10 @@ export class Translator {
 
     const remap = (sym: Sym): Sym => {
       switch (sym.k) {
-        case "scalar":
-          return { ...sym, sql: column(sym.sql) };
+        case "scalar": {
+          const value = union === undefined ? sym : this.scalar(sym);
+          return { ...value, sql: column(value.sql) };
+        }
         case "entity": {
           const refs = new Map<string, string>();
           for (const col of sym.table.columnList) refs.set(col.key, column(sym.ref(col)));
