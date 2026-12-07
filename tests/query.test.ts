@@ -1252,6 +1252,17 @@ describe("distinctBy", () => {
       ),
     ).toEqual([1, 4, 5]);
   });
+
+  test("reuses a parameterized key in descending order", async () => {
+    const fallback = 0;
+    const query = db.users
+      .orderByDescending((u) => u.age ?? fallback)
+      .distinctBy((u) => u.age ?? fallback)
+      .select((u) => u.id);
+
+    expect(query.toSql().params).toEqual([fallback]);
+    expect(await run(query.toArray())).toEqual([2, 1, 4, 5, 3]);
+  });
 });
 
 describe("union and concat", () => {
@@ -1328,5 +1339,13 @@ describe("union and concat", () => {
         .union(db.users.select((u) => ({ name: u.name })) as never)
         .toSql(),
     ).toThrow(LinqError);
+  });
+
+  test("deduplicates nullable predicates as their JavaScript boolean values", async () => {
+    const user = db.users.where((u) => u.id === 3);
+    const flags = user.select((u) => u.age! > 30).union(user.select(() => false));
+
+    expect(await run(flags.toArray())).toEqual([false]);
+    expect(await run(flags.count())).toBe(1);
   });
 });
