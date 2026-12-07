@@ -26,8 +26,18 @@ export type Node =
   | { readonly t: "big"; readonly v: string }
   /** member access `o.n` */
   | { readonly t: "m"; readonly o: Node; readonly n: string }
-  /** method call `o.n(...a)` */
-  | { readonly t: "call"; readonly o: Node; readonly n: string; readonly a: ReadonlyArray<Node> }
+  /**
+   * method call `o.n(...a)`; with `j`, the receiver does not depend on the
+   * row, and `j` is the index of a thunk that makes the call in JavaScript
+   * given the receiver's value, for a receiver that is not a query
+   */
+  | {
+      readonly t: "call";
+      readonly o: Node;
+      readonly n: string;
+      readonly a: ReadonlyArray<Node>;
+      readonly j?: number;
+    }
   /** call of a captured function `f(...a)`; `n` is the source text of the callee */
   | { readonly t: "fn"; readonly f: Node; readonly n: string; readonly a: ReadonlyArray<Node> }
   /** binary or logical operator */
@@ -77,7 +87,7 @@ export interface LambdaAst {
 /** What the compiler attaches to a lambda at its call site. */
 export interface Quote {
   readonly ast: LambdaAst;
-  readonly captures: ReadonlyArray<() => unknown>;
+  readonly captures: ReadonlyArray<(receiver?: any) => unknown>;
 }
 
 export const QuoteSymbol: unique symbol = Symbol.for("effect-linq/quote") as never;

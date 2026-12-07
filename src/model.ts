@@ -41,7 +41,7 @@ import {
   type ModelTable,
   snakeCase,
 } from "./table.ts";
-import type { Relation, Relations } from "./translate.ts";
+import { Deferred, type Relation, type Relations } from "./translate.ts";
 
 // ---------------------------------------------------------------- builders
 
@@ -350,6 +350,16 @@ export type DbContext<Es extends Entities> = Database<TablesOf<Es>, RelationsOf<
 };
 
 /** A model's `makeEffect` fails with a schema issue; everything else here fails with `SchemaError`. */
+/** The fields of an insert given as SQL expressions, if any. */
+const sqlFields = (input: unknown): Record<string, Deferred> | undefined => {
+  if (typeof input !== "object" || input === null) return undefined;
+  let out: Record<string, Deferred> | undefined;
+  for (const [key, value] of Object.entries(input)) {
+    if (value instanceof Deferred) (out ??= {})[key] = value;
+  }
+  return out;
+};
+
 const asSchemaError = <A>(effect: Effect.Effect<A, any>): Effect.Effect<A, Schema.SchemaError> =>
   Effect.mapError(effect, (issue) =>
     Schema.isSchemaError(issue) ? issue : new Schema.SchemaError(issue),
@@ -500,16 +510,42 @@ export const dbContext = <const Es extends Entities>(
       }
       return out;
     };
+    // the insert variant without fields given as SQL expressions, by their names
+    const partial = new Map<string, any>();
+    const insertWithout = (keys: ReadonlyArray<string>): any => {
+      const id = keys.toSorted().join("\u0000");
+      let schema = partial.get(id);
+      if (schema === undefined) {
+        const kept: Record<string, Schema.Top> = {};
+        for (const [field, value] of Object.entries(insertFields)) {
+          if (!keys.includes(field)) kept[field] = value;
+        }
+        schema = Schema.Struct(kept);
+        partial.set(id, schema);
+      }
+      return schema;
+    };
     // refreshed on every update
     const onUpdate = madeBy(updateFields);
     // set on insert, when an insertFrom does not select a value
     const onInsert = model.insert === undefined ? [] : madeBy(insertFields);
     const info: ModelInfo = {
       proto: model.prototype,
-      makeInsert: (input) =>
-        typeof model.insert?.makeEffect === "function"
-          ? asSchemaError(model.insert.makeEffect(input))
-          : Effect.succeed(input as Record<string, unknown>),
+      makeInsert: (input) => {
+        if (typeof model.insert?.makeEffect !== "function") {
+          return Effect.succeed(input as Record<string, unknown>);
+        }
+        // a SQL expression (Sql.now(), Sql.expr(…)) is computed by the database: the
+        // schema validates the other fields, and the expression is written as SQL
+        const sql = sqlFields(input);
+        if (sql === undefined) return asSchemaError(model.insert.makeEffect(input));
+        const rest: Record<string, unknown> = { ...(input as Record<string, unknown>) };
+        for (const key of Object.keys(sql)) delete rest[key];
+        return Effect.map(
+          asSchemaError(insertWithout(Object.keys(sql)).makeEffect(rest)),
+          (made: any) => ({ ...made, ...sql }),
+        );
+      },
       onUpdate,
       onInsert,
       notUpdatable: new Set(Object.keys(fields).filter((field) => !(field in updateFields))),

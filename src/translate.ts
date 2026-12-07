@@ -38,7 +38,7 @@ export interface Callable {
 
 interface Env {
   readonly vars: ReadonlyMap<string, Sym>;
-  readonly captures: ReadonlyArray<() => unknown>;
+  readonly captures: ReadonlyArray<(receiver?: any) => unknown>;
 }
 
 export const callable = (quote: Quote): Callable => ({
@@ -115,6 +115,19 @@ export class Deferred {
   constructor(impl: FnImpl, args: ReadonlyArray<unknown>) {
     this.impl = impl;
     this.args = args;
+  }
+
+  /**
+   * A SQL value has no JavaScript value: `Sql.now() * 1000` computed in
+   * JavaScript would be `NaN`. It is an error instead; inside a query lambda
+   * (or `Sql.expr(() => …)`) the same expression is SQL.
+   */
+  [Symbol.toPrimitive](hint: string): string {
+    if (hint === "string") return "[SQL expression]";
+    throw new LinqError(
+      "a SQL expression (Sql.fn, Sql.now, …) cannot be computed in JavaScript. Write the " +
+        "expression inside a query lambda, or as Sql.expr(() => …) where a value is expected",
+    );
   }
 }
 
@@ -1229,23 +1242,36 @@ export class Translator {
         return constant(BigInt(node.v));
       case "m":
         return this.member(this.eval(node.o, env), node.n);
-      case "call":
+      case "call": {
+        const receiver = this.eval(node.o, env);
+        if (node.j !== undefined && receiver.k === "const") {
+          // a value that is not a query (those are collections by now): JavaScript's method
+          return this.captured(env.captures[node.j]!(receiver.value));
+        }
         return this.call(
-          this.eval(node.o, env),
+          receiver,
           node.n,
           node.a.map((arg) => this.eval(arg, env)),
         );
+      }
       case "fn": {
         const f = this.eval(node.f, env);
         const args = node.a.map((arg) => this.eval(arg, env));
         const impl = f.k === "const" ? lookupFn(f.value) : undefined;
         if (impl !== undefined) return impl(this, args);
+        // a shared query expression (see quote), applied even to plain values: its body
+        // may hold SQL that does not depend on them (`Sql.now()`, a subquery)
+        const quoted =
+          f.k === "const" && typeof f.value === "function"
+            ? ((f.value as any)[QuoteSymbol] as Quote | undefined)
+            : undefined;
+        if (quoted !== undefined && quoted.ast.b.t !== "err") {
+          return this.apply(callable(quoted), args);
+        }
         if (f.k === "const" && typeof f.value === "function" && args.every(isPlainConst)) {
-          return constant(f.value(...args.map((arg) => (arg as ConstSym).value)));
+          return this.captured(f.value(...args.map((arg) => (arg as ConstSym).value)));
         }
         if (f.k === "const" && typeof f.value === "function") {
-          // a shared query expression (see quote) applied to a row
-          const quoted = (f.value as any)[QuoteSymbol] as Quote | undefined;
           if (quoted !== undefined) return this.apply(callable(quoted), args);
           return fail(
             `${node.n}(...) is not a query expression. Declare it with quote(), or as a ` +
@@ -1334,6 +1360,14 @@ export class Translator {
               fail(`${describe(value)} cannot be spread into an object`);
           }
         }
+        // made of plain values only, it is a plain value, as JavaScript would build it
+        let plain = true;
+        for (const value of props.values()) if (value.k !== "const") plain = false;
+        if (plain) {
+          const object: Record<string, unknown> = {};
+          for (const [key, value] of props) object[key] = (value as ConstSym).value;
+          return constant(object);
+        }
         return { k: "object", props };
       }
       case "a":
@@ -1345,7 +1379,13 @@ export class Translator {
     }
   }
 
-  /** A value captured from the enclosing scope. */
+  /**
+   * A value captured from the enclosing scope, or computed in JavaScript from
+   * such values. What stands for SQL becomes SQL: a SQL function's result, a
+   * query (a collection) and a query's terminal operator (a subquery). Any
+   * other Effect has no SQL meaning, and is an error rather than an object
+   * that JavaScript operators would silently fold.
+   */
   captured(value: unknown): Sym {
     if (typeof value === "object" && value !== null) {
       if (value instanceof Deferred) {
@@ -1356,6 +1396,14 @@ export class Translator {
       }
       const subquery = (value as any)[SubquerySymbol] as Subquery | undefined;
       if (subquery !== undefined) return this.subquery(subquery);
+      if (isQuerySource(value)) return { k: "coll", make: () => this.build(value) };
+      if (EFFECT_TYPE_ID in value) {
+        return fail(
+          "an Effect cannot be used inside a query lambda. Of a query, the terminal operators " +
+            "any, all, count, sum, min, max, average and first are subqueries there " +
+            "(firstOption is not), and the query itself is a collection",
+        );
+      }
     }
     return constant(value);
   }
@@ -1388,7 +1436,7 @@ export class Translator {
         const value: any = sym.value;
         if (value == null) return constant(undefined);
         if (isQuerySource(value) && name === "length") return this.call(sym, "count", []);
-        return constant(value[name]);
+        return this.captured(value[name]);
       }
       case "entity": {
         const col = sym.table.columns[name];
@@ -1918,7 +1966,7 @@ export class Translator {
           if (result !== undefined) return result;
         }
         if (typeof f === "function" && args.every(isPlainConst)) {
-          return constant(
+          return this.captured(
             f.apply(
               value,
               args.map((arg) => (arg as ConstSym).value),
@@ -1977,7 +2025,7 @@ export class Translator {
     }
   }
 
-  /** Methods of a captured JavaScript array whose arguments depend on the row. */
+  /** Methods of a JavaScript array with arguments lowered to query expressions. */
   private arrayCall(
     values: ReadonlyArray<unknown>,
     name: string,
@@ -1985,6 +2033,15 @@ export class Translator {
   ): Sym | undefined {
     const first = args[0];
     if (first === undefined) return undefined;
+    if ((name === "map" || name === "filter" || name === "flatMap") && first.k === "lambda") {
+      const evaluate = (value: unknown, index: number) => {
+        const result = this.apply(first.fn, [constant(value), constant(index), constant(values)]);
+        return arrayValue(result, name);
+      };
+      if (name === "map") return constant(values.map(evaluate));
+      if (name === "filter") return constant(values.filter(evaluate));
+      return constant(values.flatMap(evaluate));
+    }
     if (name === "includes" && first.k !== "const" && first.k !== "lambda") {
       const present = values.filter((value) => value !== null && value !== undefined);
       // as in JavaScript, a list that holds null includes a null value
@@ -2468,7 +2525,16 @@ export class Translator {
   }
 }
 
+const arrayValue = (sym: Sym, method: string): unknown => {
+  if (sym.k === "const") return sym.value;
+  if (sym.k === "tuple") return sym.items.map((item) => arrayValue(item, method));
+  return fail(`.${method}() on a JavaScript array needs a callback that returns JavaScript values`);
+};
+
 const isPlainConst = (sym: Sym): boolean => sym.k === "const";
+
+/** `Effect.TypeId`: the key every Effect value has */
+const EFFECT_TYPE_ID = "~effect/Effect";
 
 const jsBinary = (op: string, l: any, r: any): unknown => {
   switch (op) {

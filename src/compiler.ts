@@ -81,6 +81,8 @@ export const DEFAULT_METHODS: ReadonlyArray<string> = [
   "returning",
   "onConflictDoUpdate",
   "onConflictDoNothing",
+  // `Sql.expr(() => …)`: a SQL expression used outside a query lambda
+  "expr",
 ];
 
 /** Operators that take lambdas in an options object, and the options that hold them. */
@@ -141,6 +143,15 @@ const unwrap = (node: Ast): Ast => {
       default:
         return node;
     }
+  }
+};
+
+/** Is the expression, under wrappers with no runtime meaning, an optional chain? */
+const isChain = (node: Ast): boolean => {
+  for (;;) {
+    if (node.type === "ChainExpression") return true;
+    if (node.expression === undefined || unwrap(node) === node) return false;
+    node = node.expression;
   }
 };
 
@@ -243,12 +254,41 @@ interface Site {
   readonly method: string;
   readonly index: number;
   astName: string;
-  thunks: Array<Ast>;
+  thunks: Array<Thunk>;
   /** found by name rather than at an operator call: never reported at build time */
   readonly silent?: boolean;
   /** the helper's name, which wrapping the function would otherwise lose */
   readonly name?: string;
 }
+
+/**
+ * A captured source range, rendered as `() => (range)`, or with `param` as
+ * `(param) => (param range)`: the rest of a method call applied to its
+ * receiver, which the translator evaluates first (see `lowerIndependent`).
+ */
+interface Thunk {
+  readonly start: number;
+  readonly end: number;
+  readonly param?: string;
+}
+
+/**
+ * Methods of a collection inside a lambda that a query does not have as
+ * JavaScript methods. Called on a value that does not depend on the row, the
+ * translator decides at run time: a query becomes a subquery, anything else
+ * is called in JavaScript.
+ */
+const COLLECTION_METHODS = new Set([
+  "some",
+  "every",
+  "filter",
+  "map",
+  "flatMap",
+  "includes",
+  "contains",
+]);
+
+const RECEIVER = "__linq_r";
 
 class Unsupported extends Error {
   readonly node: Ast;
@@ -503,6 +543,8 @@ export const compile = (
     }
   }
   const named = new Set<string>();
+  /** module-level helpers that are query expressions: their calls are expanded, never captured */
+  const adopted = new Set<string>();
   findSites(program);
   if (helpers.size > 0 && (sites.length > 0 || named.size > 0)) {
     // a name bound more than once in the file may not refer to the helper
@@ -531,6 +573,7 @@ export const compile = (
       const fn = helpers.get(name);
       if (fn === undefined || taken.has(fn) || bindings.get(name) !== 1) return;
       taken.add(fn);
+      adopted.add(name);
       queue.push(fn);
       sites.push({
         fn,
@@ -562,7 +605,7 @@ export const compile = (
 
   // ------------------------------------------------------------------ lowering
   const lowerSite = (site: Site): LambdaAst => {
-    const thunks: Array<Ast> = site.thunks;
+    const thunks: Array<Thunk> = site.thunks;
 
     /** Does `node` reference any name in `bound`? Respects shadowing. */
     const depends = (node: Ast, bound: ReadonlySet<string>): boolean => {
@@ -638,8 +681,99 @@ export const compile = (
       if (containsSuspension(node)) {
         throw new Unsupported("`await` and `yield` cannot be used inside a query lambda", node);
       }
-      thunks.push(node);
+      thunks.push({ start: node.start, end: node.end });
       return { t: "c", i: thunks.length - 1 };
+    };
+
+    /**
+     * An expression that does not depend on the lambda's parameters. Its
+     * values are JavaScript, but what is done with them may not be: a query
+     * (`!db.pins.any(…)`, `others.some(…)`) is a subquery, and a SQL function
+     * (`Sql.fn(…)(…) * 1000`) is SQL. So operators, calls of the file's query
+     * helpers and collection methods are lowered, and only their operands are
+     * captured; the translator computes in JavaScript what turns out to be
+     * plain values, with JavaScript's semantics (short-circuits included).
+     */
+    const lowerIndependent = (node: Ast, bound: ReadonlySet<string>): Node => {
+      const saved = thunks.length;
+      try {
+        switch (node.type) {
+          case "UnaryExpression":
+            if (node.operator === "!" || node.operator === "-" || node.operator === "+") {
+              return { t: "u", op: node.operator, a: lower(node.argument, bound) };
+            }
+            break;
+          case "BinaryExpression":
+          case "LogicalExpression":
+            if (BINARY_OPS.has(node.operator)) {
+              return {
+                t: "b",
+                op: node.operator as BinaryOp,
+                l: lower(node.left, bound),
+                r: lower(node.right, bound),
+              };
+            }
+            break;
+          case "ConditionalExpression":
+            return {
+              t: "?",
+              c: lower(node.test, bound),
+              a: lower(node.consequent, bound),
+              b: lower(node.alternate, bound),
+            };
+          case "ObjectExpression":
+            // its values may be SQL (`executeUpdate(() => ({ at: Sql.now() }))`)
+            return lowerObject(node, bound);
+          case "MemberExpression":
+            // the length of a collection is its count
+            if (
+              !node.computed &&
+              !node.optional &&
+              node.property.type === "Identifier" &&
+              node.property.name === "length"
+            ) {
+              return { t: "m", o: lower(node.object, bound), n: "length" };
+            }
+            break;
+          case "CallExpression": {
+            if (node.optional || containsSuspension(node)) break;
+            if (node.arguments.some((arg: Ast) => arg.type === "SpreadElement")) break;
+            const callee = node.callee;
+            if (
+              callee.type === "Identifier" &&
+              adopted.has(callee.name) &&
+              !bound.has(callee.name)
+            ) {
+              // a query helper of this file: expanded, so that SQL inside it stays SQL
+              return {
+                t: "fn",
+                f: capture(callee),
+                n: callee.name,
+                a: node.arguments.map((arg: Ast) => lower(arg, bound)),
+              };
+            }
+            if (
+              callee.type === "MemberExpression" &&
+              !callee.computed &&
+              !callee.optional &&
+              callee.property.type === "Identifier" &&
+              COLLECTION_METHODS.has(callee.property.name)
+            ) {
+              const o = lower(callee.object, bound);
+              const a = node.arguments.map((arg: Ast) => lower(arg, bound));
+              // the call in JavaScript, for a receiver that is not a query
+              thunks.push({ start: callee.object.end, end: node.end, param: RECEIVER });
+              return { t: "call", o, n: callee.property.name, a, j: thunks.length - 1 };
+            }
+            break;
+          }
+        }
+      } catch (error) {
+        if (!(error instanceof Unsupported)) throw error;
+      }
+      // anything else, or what cannot be lowered, is computed in JavaScript as a whole
+      thunks.length = saved;
+      return capture(node);
     };
 
     const lowerPattern = (pattern: Ast): Pattern => {
@@ -712,6 +846,28 @@ export const compile = (
       return { p, b: lower(body, bound) };
     };
 
+    const lowerObject = (node: Ast, bound: ReadonlySet<string>): Node => {
+      const props: Array<readonly [string, Node]> = [];
+      for (const prop of node.properties) {
+        if (prop.type === "SpreadElement") {
+          props.push(["...", lower(prop.argument, bound)]);
+          continue;
+        }
+        if (prop.computed) {
+          throw new Unsupported("computed keys cannot be translated to SQL", prop.key);
+        }
+        if (prop.kind !== "init") {
+          throw new Unsupported("getters and setters cannot be translated to SQL", prop);
+        }
+        const key = prop.key.type === "Identifier" ? prop.key.name : String(prop.key.value);
+        if (key === "..." || key === "__proto__") {
+          throw new Unsupported(`"${key}" is not a valid key in a query lambda`, prop.key);
+        }
+        props.push([key, lower(prop.value, bound)]);
+      }
+      return { t: "o", p: props };
+    };
+
     const lower = (raw: Ast, bound: ReadonlySet<string>): Node => {
       const node = unwrap(raw);
 
@@ -736,7 +892,10 @@ export const compile = (
       ) {
         return { t: "l", v: -unwrap(node.argument).value };
       }
-      if (!isFunctionNode(node) && !depends(node, bound)) return capture(node);
+      if (!isFunctionNode(node) && !depends(node, bound)) {
+        // an optional chain short-circuits as a whole: JavaScript keeps it
+        return isChain(raw) ? capture(node) : lowerIndependent(node, bound);
+      }
 
       switch (node.type) {
         case "Identifier":
@@ -830,27 +989,8 @@ export const compile = (
             e: node.expressions.map((expression: Ast) => lower(expression, bound)),
           };
 
-        case "ObjectExpression": {
-          const props: Array<readonly [string, Node]> = [];
-          for (const prop of node.properties) {
-            if (prop.type === "SpreadElement") {
-              props.push(["...", lower(prop.argument, bound)]);
-              continue;
-            }
-            if (prop.computed) {
-              throw new Unsupported("computed keys cannot be translated to SQL", prop.key);
-            }
-            if (prop.kind !== "init") {
-              throw new Unsupported("getters and setters cannot be translated to SQL", prop);
-            }
-            const key = prop.key.type === "Identifier" ? prop.key.name : String(prop.key.value);
-            if (key === "...") {
-              throw new Unsupported('"..." is not a valid key in a query lambda', prop.key);
-            }
-            props.push([key, lower(prop.value, bound)]);
-          }
-          return { t: "o", p: props };
-        }
+        case "ObjectExpression":
+          return lowerObject(node, bound);
 
         case "ArrayExpression": {
           const elements: Array<Node> = [];
@@ -917,7 +1057,11 @@ export const compile = (
   // sites (a query built inside a lambda), which must be wrapped in the copy too.
   const suffix = (site: Site): string => {
     const thunks = site.thunks
-      .map((node) => `() => (${render(node.start, node.end, site)})`)
+      .map((thunk) =>
+        thunk.param === undefined
+          ? `() => (${render(thunk.start, thunk.end, site)})`
+          : `(${thunk.param}) => (${thunk.param}${render(thunk.start, thunk.end, site)})`,
+      )
       .join(", ");
     const name = site.name === undefined ? "" : `, ${JSON.stringify(site.name)}`;
     return `, ${site.astName}, [${thunks}]${name})`;
