@@ -6,6 +6,7 @@ import { type Quote, QuoteSymbol } from "./ir.ts";
 import {
   compileDelete,
   compileInsert,
+  compileInsertFrom,
   compileUpdate,
   type Conflict,
   insertBatchSize,
@@ -309,15 +310,41 @@ export type Mutation<T, W, Env = SqlClient> = WriteEffect<number, Env> & Returna
 
 export interface Conflictable<T, W, Env = SqlClient> {
   /** Skips rows that violate a unique constraint (on `target`, or any). */
-  onConflictDoNothing(target?: ConflictTarget<W>): Mutation<T, W, Env>;
+  onConflictDoNothing(
+    target?: ConflictTarget<W>,
+    options?: ConflictTargetOptions<W>,
+  ): Mutation<T, W, Env>;
   /**
    * Upsert: when a row with the same `target` exists, updates it instead.
    * Without `values`, the existing row takes every inserted value.
+   *
+   * ```ts
+   * db.positions.insert(row).onConflictDoUpdate("deviceId", undefined, {
+   *   where: (existing, proposed) => existing.at < proposed.at, // only a newer position
+   * })
+   * ```
    */
   onConflictDoUpdate(
     target: ConflictTarget<W>,
     values?: UpdateOf<W> | ((existing: RowOf<W>, proposed: RowOf<W>) => UpdateOf<W>),
+    options?: ConflictUpdateOptions<W>,
   ): Mutation<T, W, Env>;
+}
+
+export interface ConflictTargetOptions<W> {
+  /**
+   * The predicate of a partial unique index (`ON CONFLICT (…) WHERE …`), for
+   * Postgres to find it: `(row) => row.deletedAt === null`.
+   */
+  readonly targetWhere?: (row: RowOf<W>) => boolean;
+}
+
+export interface ConflictUpdateOptions<W> extends ConflictTargetOptions<W> {
+  /**
+   * Updates the existing row only when this holds (`DO UPDATE … WHERE`);
+   * otherwise the row is left as it is, and is not returned.
+   */
+  readonly where?: (existing: RowOf<W>, proposed: RowOf<W>) => boolean;
 }
 
 type ConflictTarget<W> = (keyof RowOf<W> & string) | ReadonlyArray<keyof RowOf<W> & string>;
@@ -395,6 +422,35 @@ const insertRows = (
     );
   };
   return mutation(source.client, compile, run);
+};
+
+/** `onConflictDoNothing` and `onConflictDoUpdate` of an insert. */
+const conflictMethods = (conflicting: (conflict: Conflict) => unknown) => {
+  const target = (keys: string | ReadonlyArray<string> | undefined) =>
+    keys === undefined ? undefined : typeof keys === "string" ? [keys] : keys;
+  const targetWhere = (options: ConflictTargetOptions<any> | undefined) =>
+    options?.targetWhere === undefined ? undefined : lambda(options.targetWhere, "targetWhere");
+  return {
+    onConflictDoNothing: (
+      keys?: string | ReadonlyArray<string>,
+      options?: ConflictTargetOptions<any>,
+    ) =>
+      conflicting({ target: target(keys), update: undefined, targetWhere: targetWhere(options) }),
+    onConflictDoUpdate: (
+      keys: string | ReadonlyArray<string>,
+      set?: unknown,
+      options?: ConflictUpdateOptions<any>,
+    ) =>
+      conflicting({
+        target: target(keys),
+        update: {
+          values: set === undefined ? undefined : values(set, "onConflictDoUpdate"),
+          where:
+            options?.where === undefined ? undefined : lambda(options.where, "onConflictDoUpdate"),
+        },
+        targetWhere: targetWhere(options),
+      }),
+  };
 };
 
 /**
@@ -480,6 +536,66 @@ export class Query<T, W = never, Env = SqlClient> implements QuerySource, Operat
 
   distinct(): this {
     return this.with<T>({ k: "distinct" }) as this;
+  }
+
+  /**
+   * One row per key (`DISTINCT ON`): the first of each key in the query's
+   * order. The key is put first in ORDER BY, as Postgres requires, so the
+   * order given before decides which row is kept:
+   *
+   * ```ts
+   * // the latest position of each device
+   * db.positions.orderByDescending((p) => p.at).distinctBy((p) => p.deviceId)
+   * ```
+   */
+  distinctBy(key: (item: T) => unknown): this {
+    return this.with<T>({ k: "distinctBy", fn: lambda(key, "distinctBy") }) as this;
+  }
+
+  /** The rows of both queries, without duplicates (`UNION`). The two must select the same shape. */
+  union(other: Query<T, any, any>): Query<T, never, Env> {
+    return this.with({ k: "union", all: false, other });
+  }
+
+  /** The rows of both queries, duplicates included (`UNION ALL`). The two must select the same shape. */
+  concat(other: Query<T, any, any>): Query<T, never, Env> {
+    return this.with({ k: "union", all: true, other });
+  }
+
+  /**
+   * Locks the rows the query reads, until the transaction ends: `FOR UPDATE`,
+   * or the `strength` given, with `SKIP LOCKED` or `NOWAIT`. Only the rows of
+   * the query's table are locked, not those of relations it follows. Run it in
+   * a transaction (outside one, the lock ends with the statement).
+   *
+   * As the target of `executeUpdate` or `executeDelete`, the lock is taken in
+   * the subquery that chooses the rows, which makes a queue:
+   *
+   * ```ts
+   * db.jobs
+   *   .where((j) => j.claimedBy === null)
+   *   .orderBy((j) => j.seq)
+   *   .take(10)
+   *   .forUpdate({ skipLocked: true })
+   *   .executeUpdate({ claimedBy: worker })
+   *   .returning()
+   * ```
+   */
+  forUpdate(options?: LockOptions): this {
+    if (options?.skipLocked && options.noWait) {
+      throw new LinqError("forUpdate(): skipLocked and noWait cannot both be set");
+    }
+    const strength = options?.strength ?? "update";
+    if (!(strength in LOCK_STRENGTHS)) {
+      throw new LinqError(`forUpdate(): unknown strength "${String(strength)}"`);
+    }
+    return this.with<T>({
+      k: "lock",
+      lock: {
+        strength,
+        wait: options?.skipLocked ? "skipLocked" : options?.noWait ? "noWait" : undefined,
+      },
+    }) as this;
   }
 
   /** Groups rows; follow with `select` (and optionally `where`, which becomes HAVING). */
@@ -639,18 +755,48 @@ export class Query<T, W = never, Env = SqlClient> implements QuerySource, Operat
   insert(input: unknown): any {
     const single = !Array.isArray(input);
     const rows: ReadonlyArray<unknown> = single ? [input] : (input as ReadonlyArray<unknown>);
-    const conflicting = (conflict: Conflict) => insertRows(this, rows, conflict, false);
-    const target = (keys: string | ReadonlyArray<string> | undefined) =>
-      keys === undefined ? undefined : typeof keys === "string" ? [keys] : keys;
-    return Object.assign(insertRows(this, rows, undefined, single), {
-      onConflictDoNothing: (keys?: string | ReadonlyArray<string>) =>
-        conflicting({ target: target(keys), update: undefined }),
-      onConflictDoUpdate: (keys: string | ReadonlyArray<string>, set?: unknown) =>
-        conflicting({
-          target: target(keys),
-          update: { values: set === undefined ? undefined : values(set, "onConflictDoUpdate") },
-        }),
-    });
+    return Object.assign(
+      insertRows(this, rows, undefined, single),
+      conflictMethods((conflict) => insertRows(this, rows, conflict, false)),
+    );
+  }
+
+  /**
+   * Inserts the rows of a query, in one statement: `INSERT INTO … SELECT …`.
+   * The query is projected to this table's columns; columns it leaves out
+   * take their default, or the value the model generates on insert.
+   *
+   * ```ts
+   * yield* db.archive
+   *   .insertFrom(db.orders.where((o) => o.closed).select((o) => ({ orderId: o.id, total: o.total })))
+   *   .onConflictDoNothing("orderId")
+   * ```
+   */
+  insertFrom<R extends Partial<InsertOf<W>>>(
+    rows: Query<R & { readonly [K in Exclude<keyof R, keyof InsertOf<W>>]: never }, any, any>,
+  ): Insert<T, W, Env> {
+    const source = rows as QuerySource;
+    const statement = (conflict: Conflict | undefined): any => {
+      const generated = this.table.model?.onInsert ?? [];
+      if (generated.length === 0) {
+        return mutation(this.client, (returning) =>
+          compileInsertFrom(this, source, conflict, returning),
+        );
+      }
+      const fresh = Effect.forEach(generated, ({ col, make }) =>
+        Effect.map(make, (value) => [col, value] as const),
+      );
+      return mutation(
+        this.client,
+        (returning) =>
+          compileInsertFrom(this, source, conflict, returning, Effect.runSync(fresh) as never),
+        (returning) =>
+          Effect.flatMap(fresh, (extra) =>
+            runPlan(() => compileInsertFrom(this, source, conflict, returning, extra)),
+          ),
+      );
+    };
+    return Object.assign(statement(undefined), conflictMethods(statement));
   }
 
   /**
@@ -701,6 +847,20 @@ export class Query<T, W = never, Env = SqlClient> implements QuerySource, Operat
     return { sql: plan.sql, params: plan.params };
   }
 }
+
+export interface LockOptions {
+  /**
+   * `update` (the default) is `FOR UPDATE`; `noKeyUpdate`, `share` and
+   * `keyShare` are Postgres' weaker locks.
+   */
+  readonly strength?: "update" | "noKeyUpdate" | "share" | "keyShare";
+  /** Skips rows another transaction has locked, rather than waiting for them. */
+  readonly skipLocked?: boolean;
+  /** Fails at once when a row is locked by another transaction, rather than waiting. */
+  readonly noWait?: boolean;
+}
+
+const LOCK_STRENGTHS = { update: 1, noKeyUpdate: 1, share: 1, keyShare: 1 };
 
 /** A query that still has a table to write to: `never` once it was projected, grouped or joined. */
 type Writable<Q, W> = [W] extends [never] ? never : Q;

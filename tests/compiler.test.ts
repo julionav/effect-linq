@@ -48,6 +48,37 @@ describe("compiler", () => {
     expect(compile("const where = 1; export { where }", "/a.ts")).toBe(null);
   });
 
+  test("lambdas in the options of an upsert", () => {
+    const quoted = (fn: unknown) => typeof fn === "function" && QUOTE in fn;
+    const seen: Array<any> = [];
+    const q = {
+      onConflictDoUpdate: (_: unknown, __: unknown, options: unknown) => seen.push(options),
+      onConflictDoNothing: (_: unknown, options: unknown) => seen.push(options),
+      other: (_: unknown, options: unknown) => seen.push(options),
+    };
+    evaluate(
+      `const min = 1; const out = 0;
+       q.onConflictDoUpdate("k", undefined, { where: (e, p) => e.at < p.at + min, targetWhere: (r) => !r.gone, other: (x) => x });
+       q.onConflictDoNothing("k", { targetWhere: (r) => r.gone === null, where: (x) => x });
+       q.other("k", { where: (x) => x });`,
+      { q },
+    );
+    const out = seen;
+    // where and targetWhere of onConflictDoUpdate, targetWhere of onConflictDoNothing
+    expect(out.map((o: any) => [quoted(o.where), quoted(o.targetWhere), quoted(o.other)])).toEqual([
+      [true, true, false],
+      [false, true, false],
+      [false, false, false],
+    ]);
+    // only an object written in the call is looked into
+    expect(
+      compile(
+        `const options = { where: (e, p) => e.at < p.at }; q.onConflictDoUpdate("k", undefined, options);`,
+        "/a.ts",
+      ),
+    ).toBe(null);
+  });
+
   test("lowers a lambda and captures the values it closes over", () => {
     const q = recorder();
     evaluate(`const min = 18; const out = q.where((u) => u.age >= min + 1 && u.name !== null)`, {

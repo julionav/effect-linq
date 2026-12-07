@@ -1,12 +1,15 @@
 export { LinqError } from "./errors.ts";
 export * as Sql from "./functions.ts";
 export {
+  type ConflictTargetOptions,
+  type ConflictUpdateOptions,
   type Database,
   type Entity,
   type Group,
   type Included,
   type Insert,
   type InsertOne,
+  type LockOptions,
   type Many,
   type Materialize,
   type Mutation,
@@ -30,6 +33,7 @@ export {
 } from "./session.ts";
 export * as Migrations from "./migrations.ts";
 export {
+  bindContext,
   type BoundContext,
   type ContextModel,
   type ContextService,

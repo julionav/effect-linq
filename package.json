@@ -1,6 +1,6 @@
 {
   "name": "@blitz/effect-linq",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "LINQ to SQL for TypeScript: typed, composable Postgres queries written as plain lambdas, compiled at build time, on top of Effect SQL.",
   "keywords": [
     "change-tracking",

@@ -8,7 +8,14 @@
 import { LinqError, fail } from "./errors.ts";
 import { type Node, type Pattern, type Quote, QuoteSymbol } from "./ir.ts";
 import { and, compileFrag, type Frag, ident, join, Param } from "./sql.ts";
-import { type AnyTable, classify, type Column, type JsType, storedAst } from "./table.ts";
+import {
+  type AnyTable,
+  classify,
+  type Column,
+  isJsonSchema,
+  type JsType,
+  storedAst,
+} from "./table.ts";
 
 // ------------------------------------------------------------------- model
 
@@ -63,7 +70,23 @@ export type Op =
       readonly result: Callable;
     }
   | { readonly k: "selectMany"; readonly fn: Callable; readonly result: Callable | undefined }
-  | { readonly k: "include"; readonly key: string };
+  | { readonly k: "include"; readonly key: string }
+  | { readonly k: "lock"; readonly lock: Lock }
+  | { readonly k: "distinctBy"; readonly fn: Callable }
+  | { readonly k: "union"; readonly all: boolean; readonly other: QuerySource };
+
+/** A row-level lock: `FOR UPDATE`, `FOR SHARE`, … with `SKIP LOCKED` or `NOWAIT`. */
+export interface Lock {
+  readonly strength: "update" | "noKeyUpdate" | "share" | "keyShare";
+  readonly wait: "skipLocked" | "noWait" | undefined;
+}
+
+const LOCK_STRENGTH: Record<Lock["strength"], string> = {
+  update: "UPDATE",
+  noKeyUpdate: "NO KEY UPDATE",
+  share: "SHARE",
+  keyShare: "KEY SHARE",
+};
 
 export const QueryTypeId: unique symbol = Symbol.for("effect-linq/Query") as never;
 
@@ -238,8 +261,13 @@ export class Select {
   limit: number | null = null;
   offset: number | null = null;
   distinct = false;
+  /** `DISTINCT ON (…)`: one row per key, the first in ORDER BY */
+  distinctOn: Array<Frag> | null = null;
   /** GROUP BY has been applied and projected */
   grouped = false;
+  /** the alias of what FROM reads, which a lock names when there are joins */
+  alias = "";
+  lock: Lock | null = null;
   shape: Sym = TRUE;
 }
 
@@ -433,6 +461,10 @@ const typeOfValue = (value: unknown): JsType => {
   }
 };
 
+/** JSON.stringify of parameters, which may be bigints. */
+const jsonSafe = (_: string, value: unknown): unknown =>
+  typeof value === "bigint" ? `${value}n` : value;
+
 const isNullConst = (sym: Sym): boolean => sym.k === "const" && sym.value == null;
 
 export const tableName = (table: AnyTable): string =>
@@ -487,13 +519,19 @@ export class Translator {
     const select = new Select();
     const alias = this.alias("t");
     select.from = [tableName(source.table), " AS ", ident(alias)];
+    select.alias = alias;
     select.shape = this.entity(source.table, source.rels, alias, select, false);
     for (const op of source.ops) this.applyOp(select, op);
     return select;
   }
 
   private isWindowed(select: Select): boolean {
-    return select.limit !== null || select.offset !== null || select.distinct;
+    return (
+      select.limit !== null ||
+      select.offset !== null ||
+      select.distinct ||
+      select.distinctOn !== null
+    );
   }
 
   /** Makes the select safe to filter, join or group further. */
@@ -544,12 +582,16 @@ export class Translator {
       }
       case "distinct": {
         if (select.shape.k === "group") fail("distinct cannot follow groupBy; add a select first");
-        if (select.limit !== null || select.offset !== null) this.pushdown(select);
+        if (select.lock !== null) fail("distinct cannot be combined with forUpdate()");
+        if (select.limit !== null || select.offset !== null || select.distinctOn !== null) {
+          this.pushdown(select);
+        }
         select.distinct = true;
         select.orderBy = [];
         return;
       }
       case "groupBy": {
+        if (select.lock !== null) fail("groupBy cannot be combined with forUpdate()");
         this.plain(select, "groupBy");
         const key = this.apply(op.fn, [select.shape]);
         select.groupBy = this.leaves(key, false);
@@ -565,6 +607,7 @@ export class Translator {
           right.joins.length === 0 &&
           right.where.length === 0 &&
           right.groupBy === null &&
+          right.lock === null &&
           !this.isWindowed(right) &&
           right.shape.k === "entity" &&
           right.shape.owner === right;
@@ -612,6 +655,55 @@ export class Translator {
           op.result === undefined
             ? inner.shape
             : this.apply(op.result, [select.shape, inner.shape]);
+        return;
+      }
+      case "distinctBy": {
+        if (select.shape.k === "group")
+          fail("distinctBy cannot follow groupBy; add a select first");
+        if (select.lock !== null) fail("distinctBy cannot be combined with forUpdate()");
+        if (this.isWindowed(select) || select.grouped) this.pushdown(select);
+        const keys = this.leaves(this.apply(op.fn, [select.shape]), true);
+        if (keys.length === 0) return;
+        // Postgres keeps the first row of each key in ORDER BY, which must
+        // start with the key: the key is put first, the order chosen so far
+        // then decides which row of each key is kept
+        const text = (frag: Frag) => {
+          const compiled = compileFrag(frag);
+          return `${compiled.sql}\u0000${JSON.stringify(compiled.params, jsonSafe)}`;
+        };
+        const byText = new Map(keys.map((sql) => [text(sql), sql]));
+        const leading = select.orderBy.slice(0, byText.size);
+        const orderedKeys = new Set(leading.map((order) => text(order.sql)));
+        if (orderedKeys.size === byText.size && [...orderedKeys].every((key) => byText.has(key))) {
+          // The expressions must share their parameter placeholders as well as their values.
+          select.orderBy = [
+            ...leading.map((order) => ({ ...order, sql: byText.get(text(order.sql))! })),
+            ...select.orderBy.slice(leading.length),
+          ];
+        } else {
+          select.orderBy = [
+            ...Array.from(byText.values(), (sql) => ({ sql, desc: false })),
+            ...select.orderBy.filter((order) => !byText.has(text(order.sql))),
+          ];
+        }
+        select.distinctOn = [...byText.values()];
+        return;
+      }
+      case "union": {
+        if (select.shape.k === "group") fail("union cannot follow groupBy; add a select first");
+        const right = this.build(op.other);
+        if (right.shape.k === "group") fail("the query given to union must not end with groupBy");
+        this.pushdown(select, { all: op.all, right });
+        return;
+      }
+      case "lock": {
+        if (select.shape.k === "group" || select.grouped || select.groupBy !== null) {
+          fail("forUpdate() cannot be combined with groupBy (Postgres cannot lock groups)");
+        }
+        if (select.distinct || select.distinctOn !== null) {
+          fail("forUpdate() cannot be combined with distinct or distinctBy");
+        }
+        select.lock = op.lock;
         return;
       }
       case "include": {
@@ -690,7 +782,10 @@ export class Translator {
    * Used whenever the next operator must apply to the result of a LIMIT,
    * DISTINCT or GROUP BY.
    */
-  private pushdown(select: Select): void {
+  private pushdown(
+    select: Select,
+    union?: { readonly all: boolean; readonly right: Select },
+  ): void {
     if (select.shape.k === "group") fail("groupBy must be followed by select");
     const alias = this.alias("s");
     const prefix = `${ident(alias)}.`;
@@ -699,8 +794,10 @@ export class Translator {
 
     const remap = (sym: Sym): Sym => {
       switch (sym.k) {
-        case "scalar":
-          return { ...sym, sql: column(sym.sql) };
+        case "scalar": {
+          const value = union === undefined ? sym : this.scalar(sym);
+          return { ...value, sql: column(value.sql) };
+        }
         case "entity": {
           const refs = new Map<string, string>();
           for (const col of sym.table.columnList) refs.set(col.key, column(sym.ref(col)));
@@ -728,21 +825,76 @@ export class Translator {
         case "tuple":
           return { k: "tuple", items: sym.items.map(remap) };
         case "coll":
+          if (union !== undefined) return fail("union cannot combine queries with collections");
           return remap(this.jsonCollection(sym));
         case "const":
-          return sym;
+          // both sides of a union are columns
+          return union === undefined ? sym : remap(this.scalar(sym));
         default:
           return fail(`${describe(sym)} cannot be carried through a subquery`);
       }
     };
 
+    // the other side of a union, column for column
+    const others: Array<Frag> = [];
+    const pair = (left: Sym, right: Sym): void => {
+      const mismatch = () =>
+        fail(
+          `union: the queries do not have the same shape (${describe(left)}, ${describe(right)})`,
+        );
+      switch (left.k) {
+        case "scalar":
+        case "const":
+          if (right.k !== "scalar" && right.k !== "const") return mismatch();
+          others.push(this.scalar(right).sql);
+          return;
+        case "entity":
+          if (right.k !== "entity" || right.table !== left.table) return mismatch();
+          if (left.includes !== undefined || right.includes !== undefined) {
+            fail("union cannot combine queries with include()");
+          }
+          for (const col of left.table.columnList) others.push(right.ref(col));
+          return;
+        case "object":
+          if (right.k !== "object" || right.props.size !== left.props.size) return mismatch();
+          for (const [key, value] of left.props) {
+            const other = right.props.get(key);
+            if (other === undefined) return mismatch();
+            pair(value, other);
+          }
+          return;
+        case "tuple":
+          if (right.k !== "tuple" || right.items.length !== left.items.length) return mismatch();
+          left.items.forEach((item, i) => pair(item, right.items[i]!));
+          return;
+        default:
+          return mismatch();
+      }
+    };
+    if (union !== undefined) pair(select.shape, union.right.shape);
+
     const shape = remap(select.shape);
     const windowed = select.limit !== null || select.offset !== null;
-    const orderBy = select.distinct
-      ? []
-      : select.orderBy.map((order) => ({ sql: column(order.sql), desc: order.desc }));
-    if (!windowed) select.orderBy = [];
-    const inner = this.render(select, aliased(columns));
+    const orderBy =
+      select.distinct || union !== undefined
+        ? []
+        : select.orderBy.map((order) => ({ sql: column(order.sql), desc: order.desc }));
+    // the order decides which row DISTINCT ON keeps
+    if (!windowed && select.distinctOn === null) select.orderBy = [];
+    let inner = this.render(select, aliased(columns));
+    if (union !== undefined) {
+      const right = union.right;
+      if (right.limit === null && right.offset === null && right.distinctOn === null) {
+        right.orderBy = [];
+      }
+      inner = [
+        "(",
+        inner,
+        union.all ? ") UNION ALL (" : ") UNION (",
+        this.render(right, aliased(others)),
+        ")",
+      ];
+    }
 
     select.from = ["(", inner, ") AS ", ident(alias)];
     select.derived = true;
@@ -754,12 +906,22 @@ export class Translator {
     select.limit = null;
     select.offset = null;
     select.distinct = false;
+    select.distinctOn = null;
     select.grouped = false;
+    select.alias = alias;
+    select.lock = null;
     select.shape = shape;
   }
 
   render(select: Select, columns: Frag): Frag {
-    const out: Array<Frag> = [select.distinct ? "SELECT DISTINCT " : "SELECT ", columns];
+    const out: Array<Frag> = [
+      select.distinct
+        ? "SELECT DISTINCT "
+        : select.distinctOn !== null
+          ? ["SELECT DISTINCT ON (", join(select.distinctOn, ", "), ") "]
+          : "SELECT ",
+      columns,
+    ];
     out.push(" FROM ", select.from);
     for (const j of select.joins) out.push(" ", j.kind, " ", j.sql, " ON ", j.on);
     if (select.where.length > 0) out.push(" WHERE ", join(select.where, " AND "));
@@ -778,6 +940,13 @@ export class Translator {
     }
     if (select.limit !== null) out.push(` LIMIT ${select.limit}`);
     if (select.offset !== null) out.push(` OFFSET ${select.offset}`);
+    if (select.lock !== null) {
+      out.push(" FOR ", LOCK_STRENGTH[select.lock.strength]);
+      // the joined rows of relations are not locked (nor can the nullable side of a LEFT JOIN be)
+      if (select.joins.length > 0) out.push(" OF ", ident(select.alias));
+      if (select.lock.wait === "skipLocked") out.push(" SKIP LOCKED");
+      else if (select.lock.wait === "noWait") out.push(" NOWAIT");
+    }
     return out;
   }
 
@@ -1259,6 +1428,12 @@ export class Translator {
         if (index === undefined) return fail(`"${name}" is not an index of a JSON array`);
         child = node.elements[index] ?? node.rest[0];
         if (child === undefined) return fail(`index ${name} is out of range of the JSON array`);
+        break;
+      case "Declaration":
+        if (!isJsonSchema(node)) {
+          return fail(`property "${name}" of a JSON ${node._tag} cannot be translated to SQL`);
+        }
+        child = UNTYPED;
         break;
       case "Unknown":
       case "Any":
@@ -2280,6 +2455,12 @@ export const compileQuery = (
   t.materialize = materialize;
   const columns: Array<Frag> = [];
   if (terminal.k === "scalar") {
+    if (source.ops.some((op) => op.k === "lock")) {
+      fail(
+        `forUpdate() cannot be combined with ${terminal.name}() (Postgres does not lock ` +
+          "rows for an aggregate); lock them with a query that returns them",
+      );
+    }
     const args = terminal.args.map(terminalArg);
     const result = t.collCall({ k: "coll", make: () => t.build(source) }, terminal.name, args);
     const reader = t.plan(result, columns, false);

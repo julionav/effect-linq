@@ -276,6 +276,8 @@ export interface ContextModel {
 /** One query per entity, as `database` gives, plus the model they were built from. */
 export type DbContext<Es extends Entities> = Database<TablesOf<Es>, RelationsOf<Es>> & {
   readonly $model: ContextModel;
+  /** This context bound to a client known at run time. See {@link bindContext}. */
+  readonly on: (client: SqlClient) => BoundContext<Es>;
 };
 
 /** A model's `makeEffect` fails with a schema issue; everything else here fails with `SchemaError`. */
@@ -376,6 +378,8 @@ export const dbContext = <const Es extends Entities>(
   }> = [];
 
   for (const key of Object.keys(entities)) {
+    if (key === "on")
+      fail(`dbContext: "on" cannot name an entity (it binds the context to a client)`);
     const config = entities[key]!;
     const model = config.model as any;
     const state = config.builder.state;
@@ -397,25 +401,39 @@ export const dbContext = <const Es extends Entities>(
         generated.push(field);
       if (p?.concurrencyToken) version = field;
     }
+    const json = Object.keys(fields).filter((field) =>
+      /^jsonb?$/i.test(property(field)?.type?.trim() ?? ""),
+    );
     const base = make(name, model, {
       schema: state.schema ?? options.schema,
+      json: json as never,
       columns: columnNames,
       primaryKey: state.key as never,
       defaults: generated as never,
       version: version as never,
     });
 
-    const onUpdate: Array<ModelInfo["onUpdate"][number]> = [];
-    for (const field of Object.keys(updateFields)) {
-      const col = base.columns[field];
-      if (col === undefined) continue;
-      // a field with a constructor default in the update variant is refreshed on every update
-      const single = Schema.Struct({ value: updateFields[field]! }) as any;
-      const makeValue = Effect.map(asSchemaError(single.makeEffect({})), (made: any) => made.value);
-      if (Exit.isSuccess(Effect.runSyncExit(makeValue as Effect.Effect<unknown, unknown>))) {
-        onUpdate.push({ col, make: makeValue as never });
+    // a field with a constructor default in a variant is filled in by the application
+    const madeBy = (variant: Record<string, Schema.Top>) => {
+      const out: Array<ModelInfo["onUpdate"][number]> = [];
+      for (const field of Object.keys(variant)) {
+        const col = base.columns[field];
+        if (col === undefined) continue;
+        const single = Schema.Struct({ value: variant[field]! }) as any;
+        const makeValue = Effect.map(
+          asSchemaError(single.makeEffect({})),
+          (made: any) => made.value,
+        );
+        if (Exit.isSuccess(Effect.runSyncExit(makeValue as Effect.Effect<unknown, unknown>))) {
+          out.push({ col, make: makeValue as never });
+        }
       }
-    }
+      return out;
+    };
+    // refreshed on every update
+    const onUpdate = madeBy(updateFields);
+    // set on insert, when an insertFrom does not select a value
+    const onInsert = model.insert === undefined ? [] : madeBy(insertFields);
     const info: ModelInfo = {
       proto: model.prototype,
       makeInsert: (input) =>
@@ -423,6 +441,7 @@ export const dbContext = <const Es extends Entities>(
           ? asSchemaError(model.insert.makeEffect(input))
           : Effect.succeed(input as Record<string, unknown>),
       onUpdate,
+      onInsert,
       notUpdatable: new Set(Object.keys(fields).filter((field) => !(field in updateFields))),
     };
 
@@ -538,6 +557,10 @@ export const dbContext = <const Es extends Entities>(
     tableOf: (m) => tableOf(m, "tableOf()"),
   };
   Object.defineProperty(out, "$model", { value: model, enumerable: false });
+  Object.defineProperty(out, "on", {
+    value: (client: SqlClient) => bindContext(out as never, client),
+    enumerable: false,
+  });
   return out as never;
 };
 
@@ -557,7 +580,23 @@ export type BoundContext<Es extends Entities> = Database<TablesOf<Es>, Relations
   readonly $model: ContextModel;
 };
 
-const bind = <Es extends Entities>(context: DbContext<Es>, client: SqlClient): BoundContext<Es> => {
+/**
+ * The context bound to a client: its queries, writes, sessions and
+ * transactions all run on `client` rather than on the environment's.
+ *
+ * Use it for a client that is only known at run time, such as one whose
+ * transaction sets row-level security for a request. Effect SQL keys
+ * transactions by client, so a statement run on any other client would run
+ * outside that transaction.
+ *
+ * ```ts
+ * const db = bindContext(AppDb.model, requestClient) // or AppDb.on(requestClient)
+ * ```
+ */
+export const bindContext = <Es extends Entities>(
+  context: DbContext<Es>,
+  client: SqlClient,
+): BoundContext<Es> => {
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(context)) {
     const query = (context as Record<string, Query<unknown>>)[key]!;
@@ -586,6 +625,11 @@ export type ContextService<Self, Id extends string, Es extends Entities> = Conte
    * connection: migrations, and declaring shared query expressions.
    */
   readonly model: DbContext<Es>;
+  /**
+   * The context bound to a client known only at run time, such as the
+   * transaction of a request: `AppDb.on(client)`. See {@link bindContext}.
+   */
+  readonly on: (client: SqlClient) => BoundContext<Es>;
 };
 
 /**
@@ -618,8 +662,9 @@ export const DbContext = {
       const Base = Context.Service<Self, BoundContext<Es>>()(id) as any;
       const layer = Layer.effect(
         Base,
-        SqlClient.use((client) => Effect.succeed(bind(model, client))),
+        SqlClient.use((client) => Effect.succeed(bindContext(model, client))),
       );
-      return Object.assign(Base, { layer, model }) as never;
+      const on = (client: SqlClient) => bindContext(model, client);
+      return Object.assign(Base, { layer, model, on }) as never;
     },
 };

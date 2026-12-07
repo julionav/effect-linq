@@ -29,7 +29,8 @@ const rows = yield * query;
 Writes come in two styles: explicit statements (`insert`, `executeUpdate`, `executeDelete`), and
 opt-in [change tracking](#change-tracking) through a session (`load`, assign, `saveChanges`).
 
-Status: early (0.x), published to npm as `@blitz/effect-linq`. Postgres only.
+Status: early (0.x), published to npm as `@blitz/effect-linq`. Postgres only. What changed in each
+release is in [CHANGELOG.md](CHANGELOG.md).
 See [Benchmarks](#benchmarks), [What is proven](#what-is-proven) and [Limitations](#limitations).
 
 ## Setup
@@ -243,9 +244,29 @@ export class Accounts extends Context.Service<Accounts, { … }>()("app/Accounts
 | `db.transaction(effect)`  | runs effects in one transaction; statements and session saves both take part |
 | `AppDb.layer`             | the layer that provides the context, given a Postgres client                 |
 | `AppDb.model`             | the model without a connection, for migrations and shared expressions        |
+| `AppDb.on(client)`        | the context bound to a client known only at run time (see below)             |
 
 In tests, provide `AppDb.layer` over a different client layer (a test database or container);
 nothing else changes.
+
+### A client known at run time
+
+The layer binds the context to the client of the environment once. When the client is only known
+per request, such as a transaction that sets row-level security for the caller, bind the context
+to it where it is known. Effect SQL keys transactions by client, so a statement run on another
+client would run outside that transaction:
+
+```ts
+const handle = (client: SqlClient) =>
+  client.withTransaction(
+    Effect.gen(function* () {
+      yield* client`select set_config('app.user_id', ${userId}, true)`;
+      const db = AppDb.on(client); // also AppDb.model.on(client), or bindContext(AppDb.model, client)
+      yield* db.posts.where((p) => p.published).executeUpdate({ views: 0n });
+      // queries, writes, db.session() and db.transaction() all use `client`
+    }),
+  );
+```
 
 ### Migrations
 
@@ -312,6 +333,19 @@ On a query, and on collections inside a lambda:
 `where` · `select` · `selectMany` · `orderBy` / `orderByDescending` / `thenBy` / `thenByDescending` ·
 `take` · `skip` · `distinct` · `groupBy` · `join` · `leftJoin` · `include`
 
+On a query only: `distinctBy(key)`, `union(other)` / `concat(other)`, and `forUpdate(options?)`
+(see [Row locks](#row-locks)).
+
+- **`distinctBy(key)`** is `DISTINCT ON`: one row per key, the first in the order given before
+  it. Postgres needs ORDER BY to start with the key, so the key is put first:
+  `db.positions.orderByDescending((p) => p.at).distinctBy((p) => p.deviceId)` is the latest
+  position of each device (`ORDER BY "device_id", "at" DESC`). Operators after it (`orderBy`,
+  `where`, `take`, `count`) apply to the rows it kept.
+- **`union(other)`** (`UNION`, without duplicates) and **`concat(other)`** (`UNION ALL`) combine
+  two queries that select the same shape: the same table's rows, or projections with the same
+  keys. Constants become columns (`{ id: u.id, kind: "admin" }`), paging on either side is kept,
+  and anything after applies to the combined rows.
+
 Terminal (each returns an Effect; inside a lambda they are subqueries):
 
 `yield* query` / `toArray()` · `first()` · `firstOption()` · `count()` · `any()` · `all()` · `sum()` ·
@@ -319,6 +353,55 @@ Terminal (each returns an Effect; inside a lambda they are subqueries):
 
 Also `toSql()` for logging, `quote(fn)` to keep an expression in a variable, and
 `query.asMany()` to use any query as a subquery.
+
+### Row locks
+
+`forUpdate()` locks the rows a query reads until the transaction ends:
+
+```ts
+yield *
+  db.transaction(
+    Effect.gen(function* () {
+      const account = yield* db.accounts
+        .where((a) => a.id === id)
+        .forUpdate()
+        .first();
+      // …no one else can change the row until this transaction ends
+    }),
+  );
+```
+
+| Option                                               | SQL                                                 |
+| ---------------------------------------------------- | --------------------------------------------------- |
+| (none)                                               | `FOR UPDATE`                                        |
+| `strength: "noKeyUpdate"` / `"share"` / `"keyShare"` | `FOR NO KEY UPDATE` / `FOR SHARE` / `FOR KEY SHARE` |
+| `skipLocked: true`                                   | `… SKIP LOCKED`: rows locked by others are left out |
+| `noWait: true`                                       | `… NOWAIT`: fail at once instead of waiting         |
+
+It composes with `where`, `orderBy`, `take`, `skip` and `select` in any order. Only the rows of
+the query's own table are locked: when the query follows a relation, the clause is
+`FOR UPDATE OF` that table. It cannot be combined with `groupBy`, `distinct` or an aggregate
+(`count()`, `sum()`, …), which Postgres cannot lock; those fail when the query is built.
+
+As the target of `executeUpdate` or `executeDelete`, the lock goes into the subquery that picks
+the rows. With `skipLocked`, that is a job queue whose workers never claim the same job:
+
+```ts
+const claimed =
+  yield *
+  db.transaction(
+    db.jobs
+      .where((j) => j.claimedBy === null)
+      .orderBy((j) => j.seq)
+      .take(10)
+      .forUpdate({ skipLocked: true })
+      .executeUpdate((j) => ({ claimedBy: worker, attempts: j.attempts + 1 }))
+      .returning(),
+  );
+// UPDATE "jobs" AS "u1" SET … FROM (SELECT "t0"."id" AS "c0" FROM "jobs" AS "t0"
+//   WHERE ("t0"."claimed_by" IS NULL) ORDER BY "t0"."seq" LIMIT 10 FOR UPDATE SKIP LOCKED) AS "s2"
+// WHERE "u1"."id" = "s2"."c0" RETURNING …
+```
 
 ### Inside a lambda
 
@@ -332,7 +415,7 @@ Also `toSql()` for logging, `quote(fn)` to keep an expression in a variable, and
   and array columns (`p.tags.includes("x")`, `p.tags.length`).
 - JSON columns: `a.settings.owner.name`, `a.settings.items[0].sku`, `a.settings.items.length`.
   See [JSON columns](#json-columns).
-- `Sql.like`, `Sql.ilike`, `Sql.now()`, and `Sql.fn("name")` to declare any SQL function.
+- `Sql.like`, `Sql.ilike`, `Sql.jsonContains` (`@>`), `Sql.jsonHasKey` (`?`), `Sql.now()`, and `Sql.fn("name")` to declare any SQL function.
 - Anything that does not depend on the row is ordinary JavaScript, evaluated when the query runs
   and bound as a parameter. Conditions on such values fold away, so optional filters cost nothing:
 
@@ -373,6 +456,15 @@ db.accounts
   accepted and the value is read as what it is compared with: `a.extra.region === "eu"` compares
   text, `a.extra.score > 40` a number.
 - A path the schema does not have is an error when the query is built.
+- `Sql.jsonContains(a.settings, { plan: "pro" })` is `@>` (the value is bound as `jsonb`), and
+  `Sql.jsonHasKey(a.extra, "region")` is `?`. Both take a column or a path, `json` or `jsonb`, and
+  a `jsonb` column with a GIN index is searched by it.
+
+Written values (`insert`, `executeUpdate`, upserts) are bound as JSON (`$1::jsonb`) whenever the
+column holds JSON: a struct, an array of objects, `Schema.Json`, or `Schema.Unknown` on a column
+configured with `hasColumnType("jsonb")` (or `"json"`). Objects, arrays, numbers and booleans are
+stored as such, and a string is stored as a JSON string, never parsed as JSON text. A path into a
+`Schema.Json` column is untyped, as for `Schema.Unknown`.
 
 ## Writes
 
@@ -391,6 +483,14 @@ yield *
     .where((p) => p.author.isAdmin && !p.published)
     .executeUpdate((p) => ({ views: p.views + 1n, title: `${p.author.name}: ${p.title}` }));
 yield * db.posts.where((p) => p.createdAt < cutoff).executeDelete();
+
+// insert the rows of a query: INSERT INTO … SELECT …
+yield *
+  db.archive
+    .insertFrom(
+      db.orders.where((o) => o.closed).select((o) => ({ orderId: o.id, total: o.total * 2 })),
+    )
+    .onConflictDoNothing("orderId");
 
 // upsert
 yield *
@@ -411,13 +511,33 @@ yield *
   database (`u.balance + amount`, relations, subqueries). `undefined` leaves a column alone;
   `null` sets it to NULL. (`cond ? value : undefined` is an expression, and its `undefined` is
   NULL.)
-- **Queries with joins or paging** work: `orderBy(…).take(10).executeDelete()` and conditions on
-  relations become a subquery on the primary key.
+- **Queries with joins, paging or a lock** work: `orderBy(…).take(10).executeDelete()`,
+  conditions on relations and `forUpdate()` become a subquery on the primary key.
 - **No accidental full-table writes.** A statement that nothing narrows (no condition left after
   folding, no paging, no inner join) is rejected; pass `{ unfiltered: true }` to mean it.
+- **`insertFrom(query)`** inserts what a query selects, in one statement. The query is projected
+  to the table's columns (`select((r) => ({ column: value, … }))`, checked by the type checker);
+  columns it leaves out take their database default, or the value the model generates on insert
+  (`Model.DateTimeInsert`). It takes `onConflictDoNothing`, `onConflictDoUpdate` and
+  `returning` like `insert`.
 - **Large inserts** are split to stay under Postgres' parameter limit, inside one transaction.
-- **`onConflictDoNothing(target?)`** and **`onConflictDoUpdate(target, values?)`**; without
-  `values`, the existing row takes every inserted value.
+- **`onConflictDoNothing(target?, { targetWhere })`** and
+  **`onConflictDoUpdate(target, values?, { targetWhere, where })`**; without `values`, the existing
+  row takes every inserted value. `targetWhere` is the predicate of a partial unique index
+  (`ON CONFLICT (…) WHERE …`), and `where` updates the existing row only when it holds
+  (`DO UPDATE … WHERE …`); a row it leaves alone is not counted or returned:
+
+```ts
+// one live position per device (a unique index WHERE NOT retired); keep only the newest
+yield *
+  db.positions.insert(position).onConflictDoUpdate("device", undefined, {
+    targetWhere: (p) => !p.retired,
+    where: (existing, proposed) => existing.at < proposed.at,
+  });
+// INSERT … ON CONFLICT ("device") WHERE NOT "retired"
+//   DO UPDATE SET "at" = "excluded"."at", … WHERE ("t0"."at" < "excluded"."at")
+```
+
 - The names `executeUpdate` / `executeDelete` (as in EF Core) are deliberate: the build step finds
   query lambdas by method name, and `update` is too common a name elsewhere (`Ref.update`).
 
@@ -579,7 +699,7 @@ The translation follows JavaScript, not SQL, wherever the two differ and it is p
 
 ## What is proven
 
-Run `vp test` (needs Postgres, see below). 338 tests:
+Run `vp test` (needs Postgres, see below). 364 tests:
 
 - **Differential** (`tests/differential.test.ts`): 140 expressions each run twice over the same 300
   rows, in Postgres and as the original JavaScript function, and must agree. This is what backs
@@ -601,7 +721,11 @@ Run `vp test` (needs Postgres, see below). 338 tests:
   through the Node loader hook, by Bun with its plugin preloaded, and from a `Bun.build` bundle,
   must print the same output.
 - **JSON paths** (`tests/json.test.ts`): typed and untyped paths into `jsonb` and `json` columns,
-  nulls and missing keys, array elements, grouping and ordering by a path.
+  nulls and missing keys, array elements, grouping and ordering by a path; JSON writes of
+  `Schema.Json` and `Schema.Unknown` columns; `Sql.jsonContains` and `Sql.jsonHasKey`.
+- **Locks, upserts, insertFrom** (`tests/lock.test.ts`, `tests/upsert.test.ts`,
+  `tests/insert-from.test.ts`): pinned lock clauses, two concurrent `SKIP LOCKED` claims that
+  never take the same job, partial unique indexes and conditional updates, `INSERT … SELECT`.
 - **Compiler and types** (`tests/compiler.test.ts`, `tests/types.test.ts`).
 - **Model** (`tests/model.test.ts`, `tests/models.ts`): `Model.Class` entities configured with the
   builder; two generations of migrations generated from the model and run by `PgMigrator`; the
@@ -713,11 +837,21 @@ Known gaps, roughly in the order they would matter:
   the projection of a left-joined query is not null for unmatched rows; a `leftJoin` condition
   cannot follow a relation.
 - **Update lambdas are checked for unknown columns when they run,** not by the type checker.
+  Neither is a column that `insertFrom` must set and its projection leaves out.
+- **Upsert options are written inline:** the build step finds the lambdas of `targetWhere` and
+  `where` in an object literal written in the `onConflictDoUpdate`/`onConflictDoNothing` call,
+  not in an object kept in a variable. For Postgres to match a partial index, `targetWhere`
+  should use what is inlined (booleans, `null` checks, numbers written in the lambda): a string
+  is a bind parameter, and Postgres cannot prove a predicate with a parameter implies the index's.
+- **`union` and `concat`** cannot combine projections with collections or `include`d relations,
+  and `union` needs comparable values (a `json` column, unlike `jsonb`, has no equality).
+- **Row locks** cannot name other tables (`FOR UPDATE OF` is always the query's own table) and
+  cannot be used inside a lambda.
 - **`include` is one level**, by name. For filtered or nested loading, use `select`.
 - **`groupBy` must be followed by `select`**; groups cannot be materialized as arrays.
 - **JSON paths read what is stored.** A schema that transforms values inside a JSON column (a
-  date kept as a string) is not applied to a value selected by path. There are no containment
-  (`@>`) or key-existence operators, no `some`/`includes` over a JSON array, and an update
+  date kept as a string) is not applied to a value selected by path. There is no `some`/`includes`
+  over a JSON array (`Sql.jsonContains(a.items, [{ sku }])` covers many uses), and an update
   cannot set one key or build JSON from other columns.
 - **No streaming**, no compiled-query cache (translation is cheap, but it is done every time).
 - Without `strict`, an unsupported construct is a build warning plus an error when the lambda is
