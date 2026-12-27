@@ -1,6 +1,6 @@
 /**
  * Differential tests: a compiled lambda is still an ordinary function, so
- * every expression here runs twice, once in Postgres and once in JavaScript
+ * every expression here runs twice, once in the database and once in JavaScript
  * over the same rows, and the two results must agree.
  */
 import { Effect, Schema } from "effect";
@@ -9,7 +9,7 @@ import { beforeAll, describe, expect, test } from "vite-plus/test";
 import { quote } from "../src/index.ts";
 import { from } from "../src/query.ts";
 import * as Table from "../src/table.ts";
-import { PgLive } from "./schema.ts";
+import { byDialect, Live, sqlite } from "./schema.ts";
 
 const Samples = Table.make(
   "samples",
@@ -38,7 +38,7 @@ interface Row {
 }
 
 const run = <A, E>(effect: Effect.Effect<A, E, SqlClient>): Promise<A> =>
-  Effect.runPromise(effect.pipe(Effect.provide(PgLive)));
+  Effect.runPromise(effect.pipe(Effect.provide(Live)));
 
 // deterministic pseudo-random data, dense in edge cases
 const random = (() => {
@@ -72,9 +72,23 @@ beforeAll(async () => {
       const sql = yield* SqlClient;
       yield* sql.unsafe(`drop table if exists linq_test.samples`);
       yield* sql.unsafe(
-        `create table linq_test.samples (id int primary key, a int, b int, s text, t text not null, flag boolean, f float8 not null, d timestamptz not null)`,
+        byDialect({
+          postgres: `create table linq_test.samples (id int primary key, a int, b int, s text, t text not null, flag boolean, f float8 not null, d timestamptz not null)`,
+          sqlite: `create table linq_test.samples (id int primary key, a int, b int, s text, t text not null, flag int, f real not null, d int not null)`,
+        }),
       );
-      yield* sql`insert into linq_test.samples ${sql.insert(rows as any)}`;
+      const stored = sqlite
+        ? rows.map((row) => ({
+            ...row,
+            flag: row.flag === null ? null : Number(row.flag),
+            d: row.d.getTime(),
+          }))
+        : rows;
+      yield* Effect.forEach(
+        stored,
+        (row) => sql`insert into linq_test.samples ${sql.insert(row as any)}`,
+        { discard: true },
+      );
     }),
   );
 });

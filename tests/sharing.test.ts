@@ -3,7 +3,7 @@ import type { SqlClient } from "effect/sql/SqlClient";
 import { describe, expect, test } from "vite-plus/test";
 import { compile } from "../src/compiler.ts";
 import { LinqError } from "../src/index.ts";
-import { db, PgLive } from "./schema.ts";
+import { db, Live } from "./schema.ts";
 import {
   displayName,
   isActiveAuthor,
@@ -23,7 +23,7 @@ import {
 const run = <A, E>(
   effect: Effect.Effect<A, E, SqlClient> | { toArray(): Effect.Effect<A, E, SqlClient> },
 ): Promise<A> =>
-  Effect.runPromise(("toArray" in effect ? effect.toArray() : effect).pipe(Effect.provide(PgLive)));
+  Effect.runPromise(("toArray" in effect ? effect.toArray() : effect).pipe(Effect.provide(Live)));
 
 const byId = db.users.orderBy((u) => u.id);
 

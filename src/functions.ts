@@ -4,7 +4,7 @@
  */
 import { LinqError } from "./errors.ts";
 import { type Quote, QuoteSymbol } from "./ir.ts";
-import { type Frag, join, Param } from "./sql.ts";
+import { join } from "./sql.ts";
 import type { JsType } from "./table.ts";
 import { callable, Deferred, type FnImpl, SqlFnSymbol } from "./translate.ts";
 
@@ -17,38 +17,41 @@ const define = <F extends (...args: Array<any>) => unknown>(impl: FnImpl): F => 
   return f as never;
 };
 
-const pattern = (operator: string) =>
+const pattern = (caseSensitive: boolean) =>
   define<(value: string | null, pattern: string) => boolean>((t, args) => {
     const value = t.scalar(args[0]!);
-    const other = t.scalar(args[1]!, value);
+    const given = args[1]!;
+    const other = t.scalar(given, value);
+    const constant =
+      given.k === "const" && typeof given.value === "string" ? given.value : undefined;
     return {
       k: "scalar",
-      sql: ["(", value.sql, operator, other.sql, ")"],
+      sql: t.dialect.like(value.sql, other.sql, constant, caseSensitive),
       type: "boolean",
       nullable: value.nullable || other.nullable,
       pred: true,
     };
   });
 
-/** `value LIKE pattern` */
-export const like = pattern(" LIKE ");
+/** `value LIKE pattern`; `\\` escapes `%` and `_`. */
+export const like = pattern(true);
 
 /** `value ILIKE pattern` (case-insensitive) */
-export const ilike = pattern(" ILIKE ");
+export const ilike = pattern(false);
 
 /** The database's `now()`. */
-export const now = define<() => Date>(() => ({
+export const now = define<() => Date>((t) => ({
   k: "scalar",
-  sql: "now()",
+  sql: t.dialect.now,
   type: "date",
   nullable: false,
 }));
 
 /**
- * An inline PostgreSQL string literal for predicates that must match a partial index.
+ * An inline string literal for predicates that must match a partial index.
  * Use ordinary bound values in other query predicates.
  */
-export const literal = define<<S extends string>(value: S) => S>((_, args) => {
+export const literal = define<<S extends string>(value: S) => S>((t, args) => {
   const arg = args[0];
   if (args.length !== 1 || arg?.k !== "const" || typeof arg.value !== "string") {
     throw new LinqError("Sql.literal expects a string constant");
@@ -58,7 +61,7 @@ export const literal = define<<S extends string>(value: S) => S>((_, args) => {
   }
   return {
     k: "scalar",
-    sql: `E'${arg.value.replaceAll("\\", "\\\\").replaceAll("'", "''")}'`,
+    sql: t.dialect.textLiteral(arg.value),
     type: "string",
     nullable: false,
   };
@@ -110,7 +113,7 @@ const asJsonb = (t: Parameters<FnImpl>[0], arg: Parameters<FnImpl>[1][number]) =
 /**
  * `json @> value`: the JSON value contains `value` (Postgres' containment:
  * every key and element of `value` is in it). A jsonb column with a GIN index
- * is searched by the index.
+ * is searched by the index. Postgres only.
  *
  * ```ts
  * db.accounts.where((a) => Sql.jsonContains(a.settings, { plan: "pro", owner: { name: "Ada" } }))
@@ -119,13 +122,10 @@ const asJsonb = (t: Parameters<FnImpl>[0], arg: Parameters<FnImpl>[1][number]) =
 export const jsonContains = define<(json: unknown, value: unknown) => boolean>((t, args) => {
   const json = asJsonb(t, args[0]!);
   const other = args[1]!;
-  const value: Frag =
-    other.k === "const"
-      ? new Param(JSON.stringify(other.value), "jsonb")
-      : ["(", t.scalar(other).sql, ")::jsonb"];
+  const value = other.k === "const" ? { json: JSON.stringify(other.value) } : t.scalar(other).sql;
   return {
     k: "scalar",
-    sql: ["((", json.sql, ")::jsonb @> ", value, ")"],
+    sql: t.dialect.jsonContains(json.sql, value),
     type: "boolean",
     nullable: json.nullable,
     pred: true,
@@ -145,7 +145,7 @@ export const jsonHasKey = define<(json: unknown, key: string) => boolean>((t, ar
   const key = t.scalar(args[1]!);
   return {
     k: "scalar",
-    sql: ["((", json.sql, ")::jsonb ? ", key.sql, ")"],
+    sql: t.dialect.jsonHasKey(json.sql, key.sql),
     type: "boolean",
     nullable: json.nullable || key.nullable,
     pred: true,

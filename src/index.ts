@@ -16,6 +16,7 @@ export {
   type Nullable,
   Query,
   type QueryEffect,
+  type UnreadableRow,
   quote,
   type RelationDef,
   type RowIn,

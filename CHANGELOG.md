@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.0
+
+- **SQLite** (3.42 or later), next to Postgres, with `@effect/sql-sqlite-bun` and
+  `@effect/sql-sqlite-node`. A context follows the client it runs on, so queries, writes,
+  sessions, query filters and upserts need no change; see [SQLite](README.md#sqlite) for how
+  values are stored and what is different. The SQL for Postgres is the same as before.
+- **`dialect: "sqlite"`** in a context's options, for what has no client: migrations and
+  `toSql()`. A context that names a database does not accept a client of the other.
+- **Migrations of SQLite** use `ALTER TABLE` for what it can do and make the table anew for the
+  rest, with its rows, their order and its numbering. `entity(…).withoutRowId()`.
+- **`property("nr", (p) => p.isRowId())`** maps SQLite's `rowid`, the order of insertion.
+- **Fix:** a field with a constructor default (`Schema.withConstructorDefault`) in all its variants
+  was set back to the default by every `executeUpdate` and session save that did not name it. Only
+  fields whose update variant has a schema of its own (`Model.DateTimeUpdate`) are refreshed.
+- **Fix:** the Bun plugin's output passes the type check of `Bun.build({ compile: { aot: true } })`.
+- `forUpdate()` and `Sql.jsonContains` are `LinqError`s on SQLite.
+- **`validateReads: true`** in a context's options checks everything that is read by its schema.
+  Schemas that change nothing (literals, structs in JSON) were, and are by default, not run.
+- **`query.toResults()`**, on both databases: each row as a `Result`, so that one that cannot be
+  read does not take the others with it. The failure has the row's primary key and the error.
+
 ## 0.4.2
 
 - `Sql.literal(value)` renders an escaped PostgreSQL string literal in a query lambda.

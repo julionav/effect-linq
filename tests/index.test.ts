@@ -1,9 +1,9 @@
 import { Effect } from "effect";
 import { expect, test } from "vite-plus/test";
-import { db, PgLive } from "./schema.ts";
+import { db, Live } from "./schema.ts";
 
 const run = <A, E>(effect: Effect.Effect<A, E, any>): Promise<A> =>
-  Effect.runPromise(effect.pipe(Effect.provide(PgLive)) as Effect.Effect<A, E>);
+  Effect.runPromise(effect.pipe(Effect.provide(Live)) as Effect.Effect<A, E>);
 
 test("smoke", async () => {
   const minAge = 18;

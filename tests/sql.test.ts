@@ -5,7 +5,9 @@
 import { Effect } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import { describe, expect, test } from "vite-plus/test";
-import { db, PgLive, type UserId } from "./schema.ts";
+import { dialectOf } from "../src/dialect.ts";
+import { compileQuery } from "../src/translate.ts";
+import { byDialect, db, Live, sqlite, type UserId } from "./schema.ts";
 
 const sqlOf = (query: { toSql(): { sql: string } }): string => query.toSql().sql;
 
@@ -123,14 +125,25 @@ describe("generated SQL", () => {
 });
 
 describe("query plans", () => {
-  /** The plan Postgres picks when it may not fall back to a sequential scan. */
+  const postsByAuthor = byDialect({
+    postgres: /posts_author_id_idx/,
+    sqlite: /INDEX posts_author /,
+  });
+
+  /** The plan the database picks; Postgres may not fall back to a sequential scan. */
   const plan = (query: {
     toSql(): { sql: string; params: ReadonlyArray<unknown> };
   }): Promise<string> =>
     Effect.runPromise(
       Effect.gen(function* () {
         const sql = yield* SqlClient;
-        const { sql: text, params } = query.toSql();
+        // for the client's database, which these tables do not name
+        const { sql: text, params } = compileQuery(dialectOf(sql), query as never, { k: "all" });
+        if (sqlite) {
+          const lines = yield* sql.unsafe(`explain query plan ${text}`, params as Array<unknown>)
+            .values;
+          return lines.map((line) => line[3]).join("\n");
+        }
         return yield* sql.withTransaction(
           Effect.gen(function* () {
             yield* sql.unsafe(`set local enable_seqscan = off`);
@@ -139,21 +152,32 @@ describe("query plans", () => {
             return lines.map((line) => line[0]).join("\n");
           }),
         );
-      }).pipe(Effect.provide(PgLive)),
+      }).pipe(Effect.provide(Live)),
     );
 
   test("parameters keep the column's type, so indexes apply", async () => {
     const id = 3 as UserId;
     expect(await plan(db.users.where((u) => u.id === id))).toMatch(
-      /Index Scan using users_pkey[\s\S]*Index Cond: \(id = 3\)/,
+      byDialect({
+        postgres: /Index Scan using users_pkey[\s\S]*Index Cond: \(id = 3\)/,
+        sqlite: /SEARCH t0 USING INDEX sqlite_autoindex_users_1 \(id=\?\)/,
+      }),
     );
     const email = "ada@example.com";
     expect(await plan(db.users.where((u) => u.email === email))).toMatch(
-      /Index Scan using users_email_key/,
+      byDialect({
+        postgres: /Index Scan using users_email_key/,
+        sqlite: /SEARCH t0 USING INDEX sqlite_autoindex_users_2 \(email=\?\)/,
+      }),
     );
     const ids = [1, 2, 3] as Array<UserId>;
-    expect(await plan(db.users.where((u) => ids.includes(u.id)))).toMatch(/Index Cond: \(id = ANY/);
-    expect(await plan(db.posts.where((p) => p.authorId === id))).toMatch(/posts_author_id_idx/);
+    expect(await plan(db.users.where((u) => ids.includes(u.id)))).toMatch(
+      byDialect({
+        postgres: /Index Cond: \(id = ANY/,
+        sqlite: /SEARCH t0 USING INDEX \S+ \(id=\?\)/,
+      }),
+    );
+    expect(await plan(db.posts.where((p) => p.authorId === id))).toMatch(postsByAuthor);
   });
 
   test("relations use the foreign key indexes", async () => {
@@ -161,15 +185,20 @@ describe("query plans", () => {
     // EXISTS over a to-many relation
     expect(
       await plan(db.users.where((u) => u.id === id && u.posts.some((p) => p.published))),
-    ).toMatch(/posts_author_id_idx/);
+    ).toMatch(postsByAuthor);
     // a to-one join
     expect(await plan(db.comments.where((c) => c.post.authorId === id))).toMatch(
-      /posts_author_id_idx|posts_pkey/,
+      /posts_author|posts_pkey|autoindex_posts/,
     );
     // an optional relation over a nullable foreign key still joins with `=`
     const optional = db.users.where((u) => u.id === id).select((u) => u.manager.manager.name);
     expect(optional.toSql().sql).not.toContain("DISTINCT FROM");
-    expect(await plan(optional)).toMatch(/Index Scan using users_pkey on users t2/);
+    expect(await plan(optional)).toMatch(
+      byDialect({
+        postgres: /Index Scan using users_pkey on users t2/,
+        sqlite: /SEARCH t2 USING INDEX sqlite_autoindex_users_1 \(id=\?\)/,
+      }),
+    );
     // nested collection
     expect(
       await plan(
@@ -177,6 +206,6 @@ describe("query plans", () => {
           .where((p) => p.id === 1)
           .select((p) => ({ id: p.id, comments: p.comments.select((c) => c.body) })),
       ),
-    ).toMatch(/comments_post_id_idx/);
+    ).toMatch(byDialect({ postgres: /comments_post_id_idx/, sqlite: /INDEX comments_post / }));
   });
 });

@@ -1,7 +1,7 @@
 {
   "name": "@blitz/effect-linq",
-  "version": "0.4.2",
-  "description": "LINQ to SQL for TypeScript: typed, composable Postgres queries written as plain lambdas, compiled at build time, on top of Effect SQL.",
+  "version": "0.5.0",
+  "description": "LINQ to SQL for TypeScript: typed, composable Postgres and SQLite queries written as plain lambdas, compiled at build time, on top of Effect SQL.",
   "keywords": [
     "change-tracking",
     "effect",
@@ -11,7 +11,8 @@
     "orm",
     "postgres",
     "query-builder",
-    "sql"
+    "sql",
+    "sqlite"
   ],
   "license": "MIT",
   "author": "Julio",
@@ -58,8 +59,11 @@
   "devDependencies": {
     "@effect/platform-node": "4.1.4",
     "@effect/sql-pg": "4.1.4",
+    "@effect/sql-sqlite-bun": "4.1.4",
+    "@effect/sql-sqlite-node": "4.1.4",
     "@effect/vitest": "^4.1.4",
     "@hona/strobe": "^0.44.0",
+    "@types/bun": "^1.5.0",
     "@types/node": "^26.6.5",
     "effect": "4.1.4",
     "typescript": "^7.0.2",

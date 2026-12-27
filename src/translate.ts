@@ -5,6 +5,8 @@
  * involves constants is computed in JavaScript, so SQL is only produced for
  * the parts that depend on the database.
  */
+import { Result } from "effect";
+import type { Bound, DatePart, Dialect, Embedding, JsonStep } from "./dialect.ts";
 import { LinqError, fail } from "./errors.ts";
 import { type FilterScope, parameter, sameScope } from "./filters.ts";
 import { type Node, type Pattern, type Quote, QuoteSymbol } from "./ir.ts";
@@ -82,13 +84,6 @@ export interface Lock {
   readonly wait: "skipLocked" | "noWait" | undefined;
 }
 
-const LOCK_STRENGTH: Record<Lock["strength"], string> = {
-  update: "UPDATE",
-  noKeyUpdate: "NO KEY UPDATE",
-  share: "SHARE",
-  keyShare: "KEY SHARE",
-};
-
 export const QueryTypeId: unique symbol = Symbol.for("effect-linq/Query") as never;
 
 export interface QuerySource {
@@ -160,6 +155,12 @@ export interface ScalarSym {
    * the value itself is not, and it is what an untyped value is compared as.
    */
   readonly jsonText?: Frag;
+  /** where an untyped JSON value is, to read it as what it is compared with */
+  readonly jsonStep?: JsonStep;
+  /** a parameter encoded for this column, and so in the form the column stores */
+  readonly as?: Column;
+  /** known to be an integer */
+  readonly whole?: boolean;
 }
 
 interface EntitySym {
@@ -306,15 +307,24 @@ const lookupFn = (f: unknown): FnImpl | undefined =>
   typeof f === "function" ? ((f as any)[SqlFnSymbol] ?? builtins.get(f)) : undefined;
 
 const numeric =
-  (render: (args: ReadonlyArray<Frag>) => Frag, arity: number, name: string): FnImpl =>
+  (
+    render: (args: ReadonlyArray<Frag>, dialect: Dialect) => Frag,
+    arity: number,
+    name: string,
+    /** NaN for some arguments, such as a negative one */
+    partial = false,
+  ): FnImpl =>
   (t, args) => {
     if (args.length < arity) fail(`${name} expects ${arity} argument(s)`);
     const scalars = args.map((arg) => t.scalar(arg));
     return {
       k: "scalar",
-      sql: render(scalars.map((s) => s.sql)),
+      sql: render(
+        scalars.map((s) => s.sql),
+        t.dialect,
+      ),
       type: "number",
-      nullable: scalars.some((s) => s.nullable),
+      nullable: scalars.some((s) => s.nullable) || (partial && t.dialect.nanIsNull),
     };
   };
 
@@ -345,23 +355,23 @@ builtins.set(
 );
 builtins.set(
   Math.sqrt,
-  numeric(([x]) => ["sqrt(", x!, ")"], 1, "Math.sqrt"),
+  numeric(([x]) => ["sqrt(", x!, ")"], 1, "Math.sqrt", true),
 );
 builtins.set(
   Math.pow,
-  numeric(([x, y]) => ["power(", x!, ", ", y!, ")"], 2, "Math.pow"),
+  numeric(([x, y]) => ["power(", x!, ", ", y!, ")"], 2, "Math.pow", true),
 );
 builtins.set(
   Math.max,
-  numeric((xs) => ["GREATEST(", join(xs, ", "), ")"], 1, "Math.max"),
+  numeric((xs, dialect) => dialect.greatest(xs), 1, "Math.max"),
 );
 builtins.set(
   Math.min,
-  numeric((xs) => ["LEAST(", join(xs, ", "), ")"], 1, "Math.min"),
+  numeric((xs, dialect) => dialect.least(xs), 1, "Math.min"),
 );
 builtins.set(Number, (t, args) => {
   const s = t.scalar(args[0] ?? fail("Number() expects an argument"));
-  return { k: "scalar", sql: ["(", s.sql, ")::float8"], type: "number", nullable: s.nullable };
+  return { k: "scalar", type: "number", ...t.dialect.toNumber(s) };
 });
 builtins.set(String, (t, args) => ({
   k: "scalar",
@@ -372,75 +382,6 @@ builtins.set(String, (t, args) => ({
 builtins.set(Boolean, (t, args) =>
   predicate(t.bool(args[0] ?? fail("Boolean() expects an argument"))),
 );
-
-// --------------------------------------------------------------- transport
-
-const fromBase64 = (value: string): Uint8Array =>
-  Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
-
-/** Converts what the driver returns for a computed expression. */
-const fromDriver = (type: JsType): ((value: any) => unknown) | undefined => {
-  switch (type) {
-    case "number":
-      return (value) => (typeof value === "number" ? value : Number(value));
-    case "bigint":
-      return (value) => (typeof value === "bigint" ? value : BigInt(value));
-    default:
-      return undefined;
-  }
-};
-
-/** Values inside JSON lose their type; these restore what the driver would return. */
-const toJson = (s: ScalarSym): Frag => {
-  if (s.decode !== undefined) return s.sql;
-  if (s.col?.wire === "array") {
-    // JSON numbers cannot hold an int8, and JSON has no dates
-    if (s.col.element === "bigint") return ["(", s.sql, ")::text[]"];
-    if (s.col.element === "date") {
-      return [
-        "(SELECT COALESCE(array_agg(extract(epoch from x) * 1000 ORDER BY o), '{}') FROM unnest(",
-        s.sql,
-        ") WITH ORDINALITY AS e(x, o) WHERE ",
-        s.sql,
-        " IS NOT NULL HAVING ",
-        s.sql,
-        " IS NOT NULL)",
-      ];
-    }
-    return s.sql;
-  }
-  switch (s.col?.wire ?? s.type) {
-    case "bigint":
-      return ["(", s.sql, ")::text"];
-    case "string":
-      return s.col === undefined ? s.sql : ["(", s.sql, ")::text"];
-    case "date":
-      return ["(extract(epoch from ", s.sql, ") * 1000)"];
-    case "bytes":
-      return ["encode(", s.sql, ", 'base64')"];
-    default:
-      return s.sql;
-  }
-};
-
-const fromJson = (s: ScalarSym): ((value: any) => unknown) | undefined => {
-  if (s.decode !== undefined) return undefined;
-  if (s.col?.wire === "array") {
-    if (s.col.element === "bigint") return (value: Array<string>) => value.map((x) => BigInt(x));
-    if (s.col.element === "date") return (value: Array<number>) => value.map((x) => new Date(x));
-    return undefined;
-  }
-  switch (s.col?.wire ?? s.type) {
-    case "bigint":
-      return (value) => BigInt(value);
-    case "date":
-      return (value) => new Date(value);
-    case "bytes":
-      return fromBase64;
-    default:
-      return undefined;
-  }
-};
 
 // -------------------------------------------------------------- translator
 
@@ -457,11 +398,6 @@ const withoutNull = (ast: any): any => {
   const rest = ast.types.filter((t: any) => t._tag !== "Null" && t._tag !== "Undefined");
   return rest.length === 1 ? withoutNull(rest[0]) : undefined;
 };
-
-/** A SQL string literal. */
-const literal = (value: string): string => `'${value.replace(/'/g, "''")}'`;
-
-const escapeLike = (value: string): string => value.replace(/[\\%_]/g, (char) => `\\${char}`);
 
 const typeOfValue = (value: unknown): JsType => {
   switch (typeof value) {
@@ -508,12 +444,15 @@ export class Translator {
   private counter = 0;
   /** set by a session, to track the rows it loads */
   materialize: Materializer | undefined = undefined;
+  /** the database the statement is for */
+  readonly dialect: Dialect;
   /** the query filter parameters of the statement being compiled */
   readonly scope: FilterScope;
   /** the binding shared by all explicitly scoped sources in this statement */
   private boundScope: FilterScope;
 
-  constructor(scope?: FilterScope) {
+  constructor(dialect: Dialect, scope?: FilterScope) {
+    this.dialect = dialect;
     this.scope = scope;
     this.boundScope = scope;
   }
@@ -725,8 +664,9 @@ export class Translator {
             select.where.push(...inner.where);
           }
         } else {
-          this.pushdown(inner);
-          select.joins.push({ kind: "INNER JOIN LATERAL", sql: inner.from, on: "TRUE" });
+          this.pushdown(inner, undefined, true);
+          const kind = this.dialect.lateral === undefined ? "INNER JOIN LATERAL" : "INNER JOIN";
+          select.joins.push({ kind, sql: inner.from, on: "TRUE" });
         }
         this.reown(inner.shape, select);
         select.shape =
@@ -746,7 +686,7 @@ export class Translator {
         // start with the key: the key is put first, the order chosen so far
         // then decides which row of each key is kept
         const text = (frag: Frag) => {
-          const compiled = compileFrag(frag);
+          const compiled = compileFrag(frag, this.dialect);
           return `${compiled.sql}\u0000${JSON.stringify(compiled.params, jsonSafe)}`;
         };
         const byText = new Map(keys.map((sql) => [text(sql), sql]));
@@ -765,6 +705,7 @@ export class Translator {
           ];
         }
         select.distinctOn = [...byText.values()];
+        if (!this.dialect.distinctOn) this.numberRows(select, select.distinctOn);
         return;
       }
       case "union": {
@@ -778,6 +719,7 @@ export class Translator {
         if (select.shape.k === "group" || select.grouped || select.groupBy !== null) {
           fail("forUpdate() cannot be combined with groupBy (Postgres cannot lock groups)");
         }
+        this.dialect.checkLock();
         if (select.distinct || select.distinctOn !== null) {
           fail("forUpdate() cannot be combined with distinct or distinctBy");
         }
@@ -863,22 +805,38 @@ export class Translator {
   private pushdown(
     select: Select,
     union?: { readonly all: boolean; readonly right: Select },
-  ): void {
+    /** as a collection joined to the tables it refers to */
+    joined = false,
+    /** a further column, which is returned */
+    extra?: Frag,
+  ): string {
     if (select.shape.k === "group") fail("groupBy must be followed by select");
     const alias = this.alias("s");
     const prefix = `${ident(alias)}.`;
     const columns: Array<Frag> = [];
-    const column = (sql: Frag): string => `${prefix}${ident(`c${columns.push(sql) - 1}`)}`;
+    const lateral = joined ? this.dialect.lateral : undefined;
+    const embed: Embedding = new Map();
+    const column = (sql: Frag, type: JsType): string => {
+      const index = columns.push(sql) - 1;
+      if (lateral === undefined) return `${prefix}${ident(`c${index}`)}`;
+      const into = lateral.embed(type);
+      if (into !== undefined) embed.set(index, into);
+      return lateral.column(alias, index, type);
+    };
+    const typeOf = (col: Column): JsType => lateral?.typeOf(col) ?? col.type;
 
     const remap = (sym: Sym): Sym => {
       switch (sym.k) {
         case "scalar": {
           const value = union === undefined ? sym : this.scalar(sym);
-          return { ...value, sql: column(value.sql) };
+          const type = value.col === undefined ? value.type : typeOf(value.col);
+          return { ...value, sql: column(value.sql, type) };
         }
         case "entity": {
           const refs = new Map<string, string>();
-          for (const col of sym.table.columnList) refs.set(col.key, column(sym.ref(col)));
+          for (const col of sym.table.columnList) {
+            refs.set(col.key, column(sym.ref(col), typeOf(col)));
+          }
           let includes: Map<string, Sym> | undefined;
           if (sym.includes !== undefined) {
             includes = new Map();
@@ -925,6 +883,9 @@ export class Translator {
         case "scalar":
         case "const":
           if (right.k !== "scalar" && right.k !== "const") return mismatch();
+          if (!this.dialect.sameForm(this.scalar(left), this.scalar(right))) {
+            fail("union: a date is stored as text on one side only; use getTime() on both");
+          }
           others.push(this.scalar(right).sql);
           return;
         case "entity":
@@ -957,7 +918,8 @@ export class Translator {
     const orderBy =
       select.distinct || union !== undefined
         ? []
-        : select.orderBy.map((order) => ({ sql: column(order.sql), desc: order.desc }));
+        : select.orderBy.map((order) => ({ sql: column(order.sql, "unknown"), desc: order.desc }));
+    const added = extra === undefined ? "" : column(extra, "number");
     // the order decides which row DISTINCT ON keeps
     if (!windowed && select.distinctOn === null) select.orderBy = [];
     let inner = this.render(select, aliased(columns));
@@ -966,16 +928,19 @@ export class Translator {
       if (right.limit === null && right.offset === null && right.distinctOn === null) {
         right.orderBy = [];
       }
-      inner = [
-        "(",
-        inner,
-        union.all ? ") UNION ALL (" : ") UNION (",
-        this.render(right, aliased(others)),
-        ")",
-      ];
+      const bare = (side: Select): boolean =>
+        side.orderBy.length === 0 && side.limit === null && side.offset === null;
+      inner = this.dialect.union(
+        { sql: inner, bare: bare(select) },
+        { sql: this.render(right, aliased(others)), bare: bare(right) },
+        union.all,
+      );
     }
 
-    select.from = ["(", inner, ") AS ", ident(alias)];
+    select.from =
+      lateral === undefined
+        ? ["(", inner, ") AS ", ident(alias)]
+        : lateral.from(inner, alias, columns.length, embed);
     select.derived = true;
     select.joins = [];
     select.where = [];
@@ -991,6 +956,31 @@ export class Translator {
     select.alias = alias;
     select.lock = null;
     select.shape = shape;
+    return added;
+  }
+
+  /** `DISTINCT ON` for a database without it: the first row of each key, by its number. */
+  private numberRows(select: Select, keys: ReadonlyArray<Frag>): void {
+    select.distinctOn = null;
+    const number: Frag = [
+      "row_number() OVER (PARTITION BY ",
+      join(keys, ", "),
+      this.orderBy(select),
+      ")",
+    ];
+    const row = this.pushdown(select, undefined, false, number);
+    select.where.push([row, " = 1"]);
+  }
+
+  private orderBy(select: Select): Frag {
+    if (select.orderBy.length === 0) return "";
+    return [
+      " ORDER BY ",
+      join(
+        select.orderBy.map((order) => (order.desc ? [order.sql, " DESC"] : order.sql)),
+        ", ",
+      ),
+    ];
   }
 
   render(select: Select, columns: Frag): Frag {
@@ -1009,23 +999,9 @@ export class Translator {
       out.push(" GROUP BY ", join(select.groupBy, ", "));
     }
     if (select.having.length > 0) out.push(" HAVING ", join(select.having, " AND "));
-    if (select.orderBy.length > 0) {
-      out.push(
-        " ORDER BY ",
-        join(
-          select.orderBy.map((order) => (order.desc ? [order.sql, " DESC"] : order.sql)),
-          ", ",
-        ),
-      );
-    }
-    if (select.limit !== null) out.push(` LIMIT ${select.limit}`);
-    if (select.offset !== null) out.push(` OFFSET ${select.offset}`);
+    out.push(this.orderBy(select), this.dialect.page(select.limit, select.offset));
     if (select.lock !== null) {
-      out.push(" FOR ", LOCK_STRENGTH[select.lock.strength]);
-      // the joined rows of relations are not locked (nor can the nullable side of a LEFT JOIN be)
-      if (select.joins.length > 0) out.push(" OF ", ident(select.alias));
-      if (select.lock.wait === "skipLocked") out.push(" SKIP LOCKED");
-      else if (select.lock.wait === "noWait") out.push(" NOWAIT");
+      out.push(this.dialect.lock(select.lock, select.joins.length > 0 ? select.alias : undefined));
     }
     return out;
   }
@@ -1034,26 +1010,23 @@ export class Translator {
 
   /**
    * Adds the columns `sym` needs to `columns` and returns a function that
-   * builds the result value from a row. With `json`, the row is an object
-   * produced by `json_agg` rather than the driver's array of values.
+   * builds the result value from a row. With `nested`, the row is JSON made
+   * by the dialect's `jsonRows` rather than the driver's array of values, and
+   * `nested` is told how each column goes into it.
    */
-  plan(sym: Sym, columns: Array<Frag>, json: boolean): Reader {
+  plan(sym: Sym, columns: Array<Frag>, nested?: Embedding): Reader {
     switch (sym.k) {
       case "const": {
         const value = sym.value;
         return () => value;
       }
       case "scalar": {
-        const sql: Frag = json
-          ? sym.pred && sym.nullable
-            ? ["COALESCE(", sym.sql, ", FALSE)"]
-            : toJson(sym)
-          : sym.pred && sym.nullable
-            ? ["COALESCE(", sym.sql, ", FALSE)"]
-            : sym.sql;
+        const value = this.scalar(sym);
+        const { sql, pre, embed } =
+          nested === undefined ? this.dialect.read(value) : this.dialect.readNested(value);
         const index = columns.push(sql) - 1;
-        const key = json ? `c${index}` : index;
-        const pre = json ? fromJson(sym) : sym.col === undefined ? fromDriver(sym.type) : undefined;
+        if (embed !== undefined) nested?.set(index, embed);
+        const key = nested === undefined ? index : this.dialect.rowKey(index);
         const decode = sym.decode ?? sym.col?.decode;
         const guard = sym.col === undefined || !sym.col.nullable;
         if (pre === undefined && decode === undefined) return (row) => row[key];
@@ -1078,7 +1051,7 @@ export class Translator {
             );
           }
           presence = columns.length + table.columnList.indexOf(pk);
-          if (json) presence = `c${presence}`;
+          if (nested !== undefined) presence = this.dialect.rowKey(presence as number);
         }
         for (const col of table.columnList) {
           keys.push(col.key);
@@ -1092,14 +1065,14 @@ export class Translator {
                 col,
               },
               columns,
-              json,
+              nested,
             ),
           );
         }
         if (sym.includes !== undefined) {
           for (const [key, value] of sym.includes) {
             keys.push(key);
-            readers.push(this.plan(value, columns, json));
+            readers.push(this.plan(value, columns, nested));
           }
         }
         const size = keys.length;
@@ -1134,7 +1107,7 @@ export class Translator {
         const readers: Array<Reader> = [];
         for (const [key, value] of sym.props) {
           keys.push(key);
-          readers.push(this.plan(value, columns, json));
+          readers.push(this.plan(value, columns, nested));
         }
         const size = keys.length;
         return (row) => {
@@ -1144,11 +1117,11 @@ export class Translator {
         };
       }
       case "tuple": {
-        const readers = sym.items.map((item) => this.plan(item, columns, json));
+        const readers = sym.items.map((item) => this.plan(item, columns, nested));
         return (row) => readers.map((reader) => reader(row));
       }
       case "coll":
-        return this.plan(this.jsonCollection(sym), columns, json);
+        return this.plan(this.jsonCollection(sym), columns, nested);
       case "group":
         return fail("groupBy must be followed by select");
       case "lambda":
@@ -1161,7 +1134,8 @@ export class Translator {
     const select = collection.make();
     if (select.shape.k === "group") fail("groupBy must be followed by select");
     const columns: Array<Frag> = [];
-    const reader = this.plan(select.shape, columns, true);
+    const embed: Embedding = new Map();
+    const reader = this.plan(select.shape, columns, embed);
     const alias = this.alias("s");
     const parse = (value: any): any => (typeof value === "string" ? JSON.parse(value) : value);
     if (collection.single) {
@@ -1169,7 +1143,7 @@ export class Translator {
       const inner = this.render(select, aliased(columns));
       return {
         k: "scalar",
-        sql: ["(SELECT row_to_json(", ident(alias), ") FROM (", inner, ") AS ", ident(alias), ")"],
+        sql: this.dialect.jsonRow(inner, alias, columns.length, embed),
         type: "json",
         nullable: true,
         decode: (value) => reader(parse(value)),
@@ -1178,15 +1152,7 @@ export class Translator {
     const inner = this.render(select, aliased(columns));
     return {
       k: "scalar",
-      sql: [
-        "COALESCE((SELECT json_agg(",
-        ident(alias),
-        ") FROM (",
-        inner,
-        ") AS ",
-        ident(alias),
-        "), '[]'::json)",
-      ],
+      sql: this.dialect.jsonRows(inner, alias, columns.length, embed),
       type: "json",
       nullable: false,
       decode: (value) => {
@@ -1289,8 +1255,7 @@ export class Translator {
         if (test.k === "const") return this.eval(test.value ? node.a : node.b, env);
         const a = this.eval(node.a, env);
         const b = this.eval(node.b, env);
-        const whenTrue = this.scalar(a, b);
-        const whenFalse = this.scalar(b, a);
+        const [whenTrue, whenFalse, shared] = this.unify(this.scalar(a, b), this.scalar(b, a));
         return {
           k: "scalar",
           sql: [
@@ -1305,7 +1270,7 @@ export class Translator {
           type: whenTrue.type === "unknown" ? whenFalse.type : whenTrue.type,
           nullable: whenTrue.nullable || whenFalse.nullable,
           ...(whenTrue.pred && whenFalse.pred ? { pred: true } : {}),
-          ...this.sharedColumn(whenTrue, whenFalse),
+          ...shared,
         };
       }
       case "tpl": {
@@ -1413,12 +1378,19 @@ export class Translator {
     const collection: CollSym = { k: "coll", make: () => this.build(source) };
     switch (terminal.k) {
       case "all":
+      case "results":
         return collection;
       case "first":
         return this.collCall(collection, "first", []);
       case "scalar":
         return this.collCall(collection, terminal.name, terminal.args.map(terminalArg));
     }
+  }
+
+  /** Two values of which one is the result: in one form, and with their column if they share it. */
+  private unify(a: ScalarSym, b: ScalarSym): [ScalarSym, ScalarSym, { col?: Column }] {
+    if (this.dialect.sameForm(a, b)) return [a, b, this.sharedColumn(a, b)];
+    return [this.dialect.plain(a), this.dialect.plain(b), {}];
   }
 
   private sharedColumn(a: ScalarSym, b: ScalarSym): { col?: Column } {
@@ -1472,9 +1444,10 @@ export class Translator {
         if (name === "length" && jsonAstOf(sym) === undefined) {
           return {
             k: "scalar",
-            sql: [sym.type === "array" ? "cardinality(" : "char_length(", sym.sql, ")"],
+            sql: this.dialect.length(sym),
             type: "number",
             nullable: sym.nullable,
+            whole: true,
           };
         }
         return (
@@ -1535,9 +1508,10 @@ export class Translator {
         if (name === "length") {
           return {
             k: "scalar",
-            sql: ["jsonb_array_length((", sym.sql, ")::jsonb)"],
+            sql: this.dialect.jsonLength(sym.sql),
             type: "number",
             nullable: true,
+            whole: true,
           };
         }
         if (index === undefined) return fail(`"${name}" is not an index of a JSON array`);
@@ -1559,41 +1533,45 @@ export class Translator {
       default:
         return fail(`property "${name}" of a JSON ${node._tag} cannot be translated to SQL`);
     }
-    const key = index !== undefined && node?._tag !== "Objects" ? String(index) : literal(name);
-    const text: Frag = ["(", sym.sql, " ->> ", key, ")"];
+    const step: JsonStep = {
+      base: sym.sql,
+      key: index !== undefined && node?._tag !== "Objects" ? index : name,
+    };
     const inner = withoutNull(child);
     const type = inner === undefined ? "unknown" : classify(inner);
     switch (type) {
       case "string":
-        return { k: "scalar", sql: text, type, nullable: true };
       case "number":
-        return { k: "scalar", sql: [text, "::float8"], type, nullable: true };
       case "boolean":
-        return { k: "scalar", sql: [text, "::boolean"], type, nullable: true };
+        return { k: "scalar", sql: this.dialect.jsonScalar(step, type), type, nullable: true };
       default:
         return {
           k: "scalar",
-          sql: ["(", sym.sql, " -> ", key, ")"],
+          sql: this.dialect.jsonValue(step),
           type: "json",
           nullable: true,
           jsonAst: child,
-          jsonText: text,
+          jsonText: this.dialect.jsonPresence(step),
+          jsonStep: step,
         };
     }
   }
 
   /** A JSON value without a schema, read as what it is compared with. */
-  private jsonAs(sym: Sym, other: Sym): Sym {
-    if (sym.k !== "scalar" || sym.jsonText === undefined) return sym;
+  jsonAs(sym: Sym, other: Sym): Sym {
+    if (sym.k !== "scalar" || sym.jsonStep === undefined) return sym;
     const type =
       other.k === "const" ? typeOfValue(other.value) : other.k === "scalar" ? other.type : "json";
     switch (type) {
       case "string":
-        return { k: "scalar", sql: sym.jsonText, type, nullable: true };
       case "number":
-        return { k: "scalar", sql: [sym.jsonText, "::float8"], type, nullable: true };
       case "boolean":
-        return { k: "scalar", sql: [sym.jsonText, "::boolean"], type, nullable: true };
+        return {
+          k: "scalar",
+          sql: this.dialect.jsonUntyped(sym.jsonStep, type),
+          type,
+          nullable: true,
+        };
       default:
         return sym;
     }
@@ -1669,19 +1647,24 @@ export class Translator {
         const col = hint?.k === "scalar" ? hint.col : undefined;
         if (col?.encode !== undefined) {
           try {
-            value = Array.isArray(value) ? value.map(col.encode) : col.encode(value);
+            value =
+              Array.isArray(value) && col.wire !== "array"
+                ? value.map(col.encode)
+                : col.encode(value);
           } catch (cause) {
             return fail(
               `a value compared with column "${col.name}" does not match its schema: ${String(cause)}`,
             );
           }
         }
+        if (col !== undefined) value = this.dialect.stored(col, value);
         const type = typeOfValue(sym.value);
         return {
           k: "scalar",
           sql: new Param(value, type === "string" && hint === undefined ? "text" : undefined),
           type,
           nullable: false,
+          ...(col === undefined ? {} : { as: col }),
         };
       }
       case "coll":
@@ -1702,12 +1685,7 @@ export class Translator {
   text(sym: Sym): Frag {
     if (sym.k === "const") return new Param(String(sym.value), "text");
     const value = this.scalar(sym);
-    const sql: Frag =
-      value.type === "string"
-        ? value.sql
-        : value.type === "number"
-          ? ["(", value.sql, ")::float8::text"]
-          : ["(", value.sql, ")::text"];
+    const sql = this.dialect.toText(value);
     return value.nullable ? ["COALESCE(", sql, ", 'null')"] : sql;
   }
 
@@ -1760,9 +1738,10 @@ export class Translator {
     const value = this.scalar(sym);
     return {
       k: "scalar",
-      sql: op === "-" ? ["(-", value.sql, ")"] : ["(", value.sql, ")::float8"],
       type: value.type === "bigint" ? "bigint" : "number",
-      nullable: value.nullable,
+      ...(op === "-"
+        ? { sql: ["(-", value.sql, ")"], nullable: value.nullable }
+        : this.dialect.toNumber(value)),
     };
   }
 
@@ -1788,8 +1767,10 @@ export class Translator {
           return this.logical(" OR ", left, right);
         }
         // `value || fallback`: falsy values (null, '', 0) fall through
-        const value = left as ScalarSym;
-        const fallback = this.scalar(right, value);
+        const [value, fallback, shared] = this.unify(
+          left as ScalarSym,
+          this.scalar(right, left as ScalarSym),
+        );
         const empty =
           value.type === "string"
             ? "''"
@@ -1807,22 +1788,22 @@ export class Translator {
           ],
           type: value.type,
           nullable: fallback.nullable,
-          ...this.sharedColumn(value, fallback),
+          ...shared,
         };
       }
       case "??": {
         if (left.k === "const") return left.value == null ? evalRight() : left;
         const right = evalRight();
-        const value = this.scalar(left, right);
-        if (isNullConst(right)) return value;
-        const fallback = this.scalar(right, value);
+        const present = this.scalar(left, right);
+        if (isNullConst(right)) return present;
+        const [value, fallback, shared] = this.unify(present, this.scalar(right, present));
         return {
           k: "scalar",
           sql: ["COALESCE(", value.sql, ", ", fallback.sql, ")"],
           type: value.type === "unknown" ? fallback.type : value.type,
           nullable: fallback.nullable,
           ...(value.pred ? { pred: true } : {}),
-          ...this.sharedColumn(value, fallback),
+          ...shared,
         };
       }
     }
@@ -1844,8 +1825,7 @@ export class Translator {
       case "<=":
       case ">":
       case ">=": {
-        const l = this.scalar(left, right);
-        const r = this.scalar(right, left);
+        const [l, r] = this.unify(this.scalar(left, right), this.scalar(right, left));
         return predicate(["(", l.sql, ` ${op} `, r.sql, ")"], l.nullable || r.nullable);
       }
     }
@@ -1864,18 +1844,16 @@ export class Translator {
     if (op === "-" && l.type === "date" && r.type === "date") {
       return {
         k: "scalar",
-        sql: ["(extract(epoch from (", l.sql, " - ", r.sql, ")) * 1000)"],
+        sql: this.dialect.millisBetween(l, r),
         type: "number",
         nullable,
+        whole: true,
       };
     }
     const type: JsType = l.type === "bigint" || r.type === "bigint" ? "bigint" : "number";
-    // JS division is floating point; Postgres would truncate integers.
-    const sql: Frag =
-      op === "/" && type === "number"
-        ? ["((", l.sql, ")::float8 / ", r.sql, ")"]
-        : ["(", l.sql, ` ${op} `, r.sql, ")"];
-    return { k: "scalar", sql, type, nullable };
+    if (op === "/" && type === "number") return { k: "scalar", type, ...this.dialect.divide(l, r) };
+    if (op === "%") return { k: "scalar", type, ...this.dialect.remainder(l, r, type) };
+    return { k: "scalar", sql: ["(", l.sql, ` ${op} `, r.sql, ")"], type, nullable };
   }
 
   /** `sym` as a condition, keeping track of whether it can be NULL. */
@@ -1915,7 +1893,11 @@ export class Translator {
       const other = right;
       const both = left.nullable && other.nullable;
       const same = and(
-        keys.map((key) => [left.ref(key), both ? " IS NOT DISTINCT FROM " : " = ", other.ref(key)]),
+        keys.map((key) =>
+          both
+            ? this.dialect.same(left.ref(key), other.ref(key), false)
+            : [left.ref(key), " = ", other.ref(key)],
+        ),
       );
       if (both) return predicate(negate ? ["NOT ", same] : same);
       const nullable = left.nullable || other.nullable;
@@ -1924,22 +1906,13 @@ export class Translator {
         !negate && nullable,
       );
     }
-    const l = this.scalar(left, right);
-    const r = this.scalar(right, left);
+    const [l, r] = this.unify(this.scalar(left, right), this.scalar(right, left));
+    const [x, y] = this.dialect.equal(l, r);
     // JS has no three-valued logic: null === null, and null !== 1 is true.
-    if (l.nullable && r.nullable) {
-      return predicate([
-        "(",
-        l.sql,
-        negate ? " IS DISTINCT FROM " : " IS NOT DISTINCT FROM ",
-        r.sql,
-        ")",
-      ]);
+    if ((l.nullable && r.nullable) || (negate && (l.nullable || r.nullable))) {
+      return predicate(["(", this.dialect.same(x, y, negate), ")"]);
     }
-    if (negate && (l.nullable || r.nullable)) {
-      return predicate(["(", l.sql, " IS DISTINCT FROM ", r.sql, ")"]);
-    }
-    return predicate(["(", l.sql, negate ? " <> " : " = ", r.sql, ")"], l.nullable || r.nullable);
+    return predicate(["(", x, negate ? " <> " : " = ", y, ")"], l.nullable || r.nullable);
   }
 
   // ------------------------------------------------------------------ calls
@@ -2050,11 +2023,11 @@ export class Translator {
       if (present.length === 0) {
         return hasNull && value.nullable ? predicate(["(", value.sql, " IS NULL)"]) : FALSE;
       }
-      const list = this.scalar(constant(present), value);
+      const inList = this.dialect.inList(this, value, present);
       if (hasNull && value.nullable) {
-        return predicate(["(", value.sql, " IS NULL OR ", value.sql, " = ANY(", list.sql, "))"]);
+        return predicate(["(", value.sql, " IS NULL OR ", inList, ")"]);
       }
-      return predicate(["(", value.sql, " = ANY(", list.sql, "))"], value.nullable);
+      return predicate(["(", inList, ")"], value.nullable);
     }
     if ((name === "some" || name === "every") && first.k === "lambda") {
       const every = name === "every";
@@ -2183,9 +2156,10 @@ export class Translator {
         select.orderBy = [];
         return {
           k: "scalar",
-          sql: ["(", this.render(select, "count(*)::int"), ")"],
+          sql: ["(", this.render(select, this.dialect.count("*", "")), ")"],
           type: "number",
           nullable: false,
+          whole: true,
         };
       }
       case "sum": {
@@ -2203,7 +2177,7 @@ export class Translator {
         const value = this.scalar(select.shape);
         return {
           k: "scalar",
-          sql: ["(", this.render(select, ["avg(", value.sql, ")::float8"]), ")"],
+          sql: ["(", this.render(select, this.dialect.average(value.sql, undefined)), ")"],
           type: "number",
           nullable: true,
         };
@@ -2281,9 +2255,10 @@ export class Translator {
         const what: Frag = group.distinct ? ["DISTINCT ", this.scalar(group.element).sql] : "*";
         return {
           k: "scalar",
-          sql: ["count(", what, ")", filter(extra), "::int"],
+          sql: this.dialect.count(what, filter(extra)),
           type: "number",
           nullable: false,
+          whole: true,
         };
       }
       case "sum": {
@@ -2299,7 +2274,7 @@ export class Translator {
         const v = value();
         return {
           k: "scalar",
-          sql: ["(avg(", distinct, v.sql, ")", filter(), ")::float8"],
+          sql: this.dialect.average([distinct, v.sql], filter()),
           type: "number",
           nullable: true,
         };
@@ -2319,14 +2294,7 @@ export class Translator {
           return predicate(["(count(*)", filter(), " > 0)"]);
         }
         const test = this.bool(this.apply(this.lambda(first, name), [group.element]));
-        return predicate([
-          "COALESCE(",
-          some ? "bool_or(" : "bool_and(",
-          test,
-          ")",
-          filter(),
-          some ? ", FALSE)" : ", TRUE)",
-        ]);
+        return predicate(this.dialect.aggregateBool(test, filter(), some));
       }
       default:
         return fail(`.${name}() is not supported on a group; use an aggregate`);
@@ -2348,52 +2316,33 @@ export class Translator {
       type: "number",
       nullable,
     });
-    const like = (pattern: (escaped: string) => string, fallback: (other: Frag) => Frag): Sym => {
+    const dialect = this.dialect;
+    /** a test for a part of the string, given as a constant or as an expression */
+    const search = (test: Dialect["includes"]): Sym => {
       const other = arg(0);
       if (other.k === "const" && typeof other.value === "string") {
-        return predicate(
-          ["(", self.sql, " LIKE ", new Param(pattern(escapeLike(other.value))), ")"],
-          self.nullable,
-        );
+        return predicate(test(self.sql, { text: other.value }), self.nullable);
       }
       const value = this.scalar(other, self);
-      return predicate(fallback(value.sql), self.nullable || value.nullable);
+      return predicate(test(self.sql, value.sql), self.nullable || value.nullable);
     };
-    const part = (field: string, utc: boolean, offset = ""): ScalarSym =>
-      number([
-        "(extract(",
-        field,
-        " from ",
-        utc ? ["(", self.sql, " AT TIME ZONE 'UTC')"] : self.sql,
-        ")::int",
-        offset,
-        ")",
-      ]);
+    const whole = (sql: Frag): ScalarSym => ({ ...number(sql), whole: true });
+    const part = (field: DatePart, utc: boolean): ScalarSym =>
+      whole(dialect.datePart(self, field, utc));
+    const bound = (sym: Sym): Bound => ({ sql: this.scalar(sym).sql, constant: sym.k === "const" });
 
     switch (name) {
       // ----- strings
       case "startsWith":
-        return like(
-          (escaped) => `${escaped}%`,
-          (other) => ["starts_with(", self.sql, ", ", other, ")"],
-        );
+        return search(dialect.startsWith);
       case "endsWith":
-        return like(
-          (escaped) => `%${escaped}`,
-          (other) => ["(right(", self.sql, ", char_length(", other, ")) = ", other, ")"],
-        );
+        return search(dialect.endsWith);
       case "includes": {
         if (self.type === "array") {
           const value = this.scalar(arg(0));
-          return predicate(
-            ["(", value.sql, " = ANY(", self.sql, "))"],
-            self.nullable || value.nullable,
-          );
+          return predicate(dialect.arrayHas(self, value), self.nullable || value.nullable);
         }
-        return like(
-          (escaped) => `%${escaped}%`,
-          (other) => ["(strpos(", self.sql, ", ", other, ") > 0)"],
-        );
+        return search(dialect.includes);
       }
       case "toLowerCase":
       case "toLocaleLowerCase":
@@ -2402,39 +2351,27 @@ export class Translator {
       case "toLocaleUpperCase":
         return text(["upper(", self.sql, ")"]);
       case "trim":
-        return text(["btrim(", self.sql, ", E' \\t\\n\\r')"]);
+        return text(dialect.trim(self.sql, "both"));
       case "trimStart":
-        return text(["ltrim(", self.sql, ", E' \\t\\n\\r')"]);
+        return text(dialect.trim(self.sql, "start"));
       case "trimEnd":
-        return text(["rtrim(", self.sql, ", E' \\t\\n\\r')"]);
+        return text(dialect.trim(self.sql, "end"));
       case "substring":
       case "slice": {
         const start = arg(0);
         const end = args[1];
-        for (const bound of [start, end]) {
-          if (bound?.k === "const" && typeof bound.value === "number" && bound.value < 0) {
+        for (const at of [start, end]) {
+          if (at?.k === "const" && typeof at.value === "number" && at.value < 0) {
             fail(`.${name}() with a negative index cannot be translated to SQL`);
           }
         }
-        const from = this.scalar(start).sql;
-        if (end === undefined) return text(["substr(", self.sql, ", (", from, ") + 1)"]);
-        const to = this.scalar(end).sql;
-        return text([
-          "substr(",
-          self.sql,
-          ", (",
-          from,
-          ") + 1, GREATEST((",
-          to,
-          ") - (",
-          from,
-          "), 0))",
-        ]);
+        const to = end === undefined ? undefined : bound(end);
+        return text(dialect.slice(self.sql, bound(start), to, name === "slice"));
       }
       case "charAt":
-        return text(["substr(", self.sql, ", (", this.scalar(arg(0)).sql, ") + 1, 1)"]);
+        return text(dialect.charAt(self.sql, this.scalar(arg(0)).sql));
       case "indexOf":
-        return number(["(strpos(", self.sql, ", ", this.scalar(arg(0), self).sql, ") - 1)"]);
+        return whole(dialect.indexOf(self.sql, this.scalar(arg(0), self).sql));
       case "replaceAll":
         return text([
           "replace(",
@@ -2449,57 +2386,37 @@ export class Translator {
         return text(["(", join([self.sql, ...args.map((other) => this.text(other))], " || "), ")"]);
       case "padStart":
       case "padEnd": {
-        // unlike lpad/rpad, JS never truncates a string that is already long enough
         const length = this.scalar(arg(0)).sql;
-        return text([
-          "CASE WHEN char_length(",
-          self.sql,
-          ") >= ",
-          length,
-          " THEN ",
-          self.sql,
-          name === "padStart" ? " ELSE lpad(" : " ELSE rpad(",
-          self.sql,
-          ", ",
-          length,
-          args[1] === undefined ? "" : [", ", this.scalar(args[1], self).sql],
-          ") END",
-        ]);
+        const fill = args[1] === undefined ? undefined : this.scalar(args[1], self).sql;
+        return text(dialect.pad(self.sql, name === "padStart" ? "start" : "end", length, fill));
       }
       case "toString":
+        // of a string, Postgres' cast is kept although it changes nothing
         return text(
-          self.type === "number" ? ["(", self.sql, ")::float8::text"] : ["(", self.sql, ")::text"],
+          self.type === "string" ? dialect.stringToString(self.sql) : dialect.toText(self),
         );
 
       // ----- numbers
       case "toFixed":
-        return text([
-          "round((",
-          self.sql,
-          ")::numeric, ",
-          args[0] === undefined ? "0" : this.scalar(args[0]).sql,
-          ")::text",
-        ]);
+        return text(
+          dialect.toFixed(self.sql, args[0] === undefined ? "0" : this.scalar(args[0]).sql),
+        );
 
       // ----- dates
       case "getTime":
       case "valueOf":
         if (self.type !== "date") break;
-        return number(["(extract(epoch from ", self.sql, ") * 1000)"]);
+        return whole(dialect.millis(self));
       case "toISOString":
-        return text([
-          "to_char(",
-          self.sql,
-          ` AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`,
-        ]);
+        return text(dialect.isoText(self));
       case "getFullYear":
         return part("year", false);
       case "getUTCFullYear":
         return part("year", true);
       case "getMonth":
-        return part("month", false, " - 1");
+        return part("month", false);
       case "getUTCMonth":
-        return part("month", true, " - 1");
+        return part("month", true);
       case "getDate":
         return part("day", false);
       case "getUTCDate":
@@ -2575,6 +2492,8 @@ const jsBinary = (op: string, l: any, r: any): unknown => {
 
 export type Terminal =
   | { readonly k: "all" }
+  /** each row apart: read, or why it cannot be */
+  | { readonly k: "results" }
   | { readonly k: "first" }
   | {
       readonly k: "scalar";
@@ -2595,11 +2514,12 @@ const terminalArg = (arg: Callable | { readonly value: unknown }): Sym =>
   "value" in arg ? constant(arg.value) : { k: "lambda", fn: arg };
 
 export const compileQuery = (
+  dialect: Dialect,
   source: QuerySource,
   terminal: Terminal,
   materialize?: Materializer,
 ): Plan => {
-  const t = new Translator(source.scope);
+  const t = new Translator(dialect, source.scope);
   t.materialize = materialize;
   const columns: Array<Frag> = [];
   if (terminal.k === "scalar") {
@@ -2611,15 +2531,51 @@ export const compileQuery = (
     }
     const args = terminal.args.map(terminalArg);
     const result = t.collCall({ k: "coll", make: () => t.build(source) }, terminal.name, args);
-    const reader = t.plan(result, columns, false);
-    const compiled = compileFrag(["SELECT ", aliased(columns)]);
+    const reader = t.plan(result, columns);
+    const compiled = compileFrag(["SELECT ", aliased(columns)], dialect);
     return { ...compiled, read: (rows) => reader(rows[0] as Row) };
   }
   const select = t.build(
     terminal.k === "first" ? { ...source, ops: [...source.ops, { k: "take", n: 1 }] } : source,
   );
-  const reader = t.plan(select.shape, columns, false);
-  const compiled = compileFrag(t.render(select, aliased(columns)));
+  const { shape } = select;
+  const reader = t.plan(shape, columns);
+  if (terminal.k === "results") {
+    // says which row it is when the row cannot be read
+    const key =
+      shape.k === "entity" && shape.table.primaryKey.length > 0
+        ? t.plan(
+            {
+              k: "object",
+              props: new Map(
+                shape.table.primaryKey.map((col) => [col.key, t.member(shape, col.key)]),
+              ),
+            },
+            columns,
+          )
+        : () => undefined;
+    const attempt = <A>(read: (row: Row) => unknown, row: Row, failed: (error: unknown) => A) => {
+      try {
+        return Result.succeed(read(row));
+      } catch (error) {
+        return failed(error);
+      }
+    };
+    return {
+      ...compileFrag(t.render(select, aliased(columns)), dialect),
+      read: (rows) =>
+        rows.map((row) =>
+          attempt(reader, row as Row, (error) => {
+            const found = attempt(key, row as Row, () => undefined);
+            return Result.fail({
+              key: found === undefined ? undefined : Result.getOrUndefined(found),
+              error,
+            });
+          }),
+        ),
+    };
+  }
+  const compiled = compileFrag(t.render(select, aliased(columns)), dialect);
   return {
     ...compiled,
     read: (rows) => {

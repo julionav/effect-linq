@@ -1,5 +1,6 @@
 import { type Effect, Schema } from "effect";
 import type { Model } from "effect/schema";
+import type { DialectName } from "./dialect.ts";
 import { fail } from "./errors.ts";
 import type { QueryFilter } from "./filters.ts";
 
@@ -37,6 +38,16 @@ export interface Column {
   readonly encode: ((value: unknown) => unknown) | undefined;
   /** Validates and encodes a value to be written; throws a `SchemaError`. */
   readonly write: (value: unknown) => unknown;
+  /** what the context says about the column in the database */
+  readonly declared: DeclaredColumn | undefined;
+}
+
+export interface DeclaredColumn {
+  /** the type it was configured with, as opposed to one inferred for migrations */
+  readonly type?: string | undefined;
+  readonly defaultSql?: string | undefined;
+  /** SQLite's `rowid`: it is there without being declared, and cannot be written */
+  readonly rowId?: boolean | undefined;
 }
 
 export type Fields = { readonly [key: string]: Schema.Top };
@@ -50,11 +61,15 @@ export interface Table<
   readonly "~defaults"?: D;
   readonly [TableTypeId]: typeof TableTypeId;
   readonly name: Name;
+  /** the database its context is for, when the context says so */
+  readonly dialect: DialectName | undefined;
   readonly schema: string | undefined;
   readonly fields: F;
   readonly columns: { readonly [key: string]: Column };
   readonly columnList: ReadonlyArray<Column>;
   readonly primaryKey: ReadonlyArray<Column>;
+  /** SQLite's `rowid`, when the model maps it */
+  readonly rowId: Column | undefined;
   /** optimistic concurrency counter, see {@link TableOptions.version} */
   readonly version: Column | undefined;
   /** set when the table was declared from a `Model.Class`, see {@link ModelTable} */
@@ -88,7 +103,7 @@ export interface ModelInfo {
 }
 
 export interface ColumnDdl {
-  /** the Postgres type, such as `text` or `numeric(12,2)` */
+  /** the database's type, such as `text` or `numeric(12,2)` */
   readonly type: string;
   readonly defaultSql: string | undefined;
   readonly identity: boolean;
@@ -113,6 +128,8 @@ export interface TableDdl {
   readonly columns: { readonly [key: string]: ColumnDdl };
   readonly indexes: ReadonlyArray<IndexDdl>;
   readonly foreignKeys: ReadonlyArray<ForeignKeyDdl>;
+  /** SQLite's `WITHOUT ROWID` */
+  readonly withoutRowId?: boolean;
 }
 
 /** A table declared from a `Model.Class`: rows are instances, and writes follow its variants. */
@@ -190,8 +207,14 @@ export interface TableOptions<F, D extends keyof F = never> {
    * was read, and increments it.
    */
   readonly version?: keyof F & string;
-  /** Postgres schema; defaults to the search path. */
+  /** Postgres schema (defaults to the search path), or attached database of SQLite. */
   readonly schema?: string;
+  /** The database, when the statements are to be shown without a client. */
+  readonly dialect?: DialectName | undefined;
+  /** Check what is read by its schema, also where the schema changes nothing. */
+  readonly validateReads?: boolean | undefined;
+  /** What is known about columns in the database. */
+  readonly declared?: { readonly [K in keyof F]?: DeclaredColumn };
   /**
    * Columns stored as `json` or `jsonb` whose schema does not say so
    * (`Schema.Unknown`): their values are written as JSON.
@@ -288,12 +311,35 @@ const elementOf = (ast: any): JsType | undefined => {
   return classify(ast.rest[0]);
 };
 
+const INT_CHECKS = new Set([
+  "effect/schema/isInt",
+  "effect/schema/isInt32",
+  "effect/schema/isUint32",
+  "effect/schema/isUint8",
+  "effect/schema/isInt16",
+]);
+
+/** Does the schema only accept integers? */
+export const isInteger = (ast: any): boolean => {
+  if (ast?._tag === "Union") return ast.types.some(isInteger);
+  const visit = (check: any): boolean =>
+    INT_CHECKS.has(check?.annotations?.representation?.id) ||
+    (Array.isArray(check?.checks) && check.checks.some(visit));
+  return Array.isArray(ast?.checks) && ast.checks.some(visit);
+};
+
+/** Is the column a number that is always an integer? */
+export const isIntegerColumn = (col: Column): boolean =>
+  col.wire === "number" && isInteger(storedAst(col));
+
 const makeColumn = (
   key: string,
   name: string,
   schema: Schema.Top,
   hasDefault: boolean,
   json: boolean,
+  declared: DeclaredColumn | undefined,
+  validateReads: boolean,
 ): Column => {
   const encoded = Schema.toEncoded(schema as any) as Schema.Top;
   const transforms = encoded.ast !== schema.ast;
@@ -312,9 +358,11 @@ const makeColumn = (
     element: elementOf(encoded.ast),
     nullable: Schema.is(encoded as any)(null),
     hasDefault,
-    decode: transforms ? (Schema.decodeUnknownSync(schema as any) as any) : undefined,
+    decode:
+      transforms || validateReads ? (Schema.decodeUnknownSync(schema as any) as any) : undefined,
     encode: transforms ? (Schema.encodeUnknownSync(schema as any) as any) : undefined,
     write: Schema.encodeUnknownSync(schema as any) as any,
+    declared,
   };
 };
 
@@ -324,7 +372,8 @@ const makeColumn = (
  *
  * Each schema decodes from what the Postgres driver returns for the column:
  * `number` for int4/float8, `bigint` for int8, `string` for numeric/uuid/date,
- * `Date` for timestamps, `Uint8Array` for bytea.
+ * `Date` for timestamps, `Uint8Array` for bytea. SQLite's values are brought
+ * to the same forms first, so one schema serves both.
  */
 export const make = <const Name extends string, F extends Fields, const D extends keyof F = never>(
   name: Name,
@@ -349,7 +398,15 @@ export const make = <const Name extends string, F extends Fields, const D extend
       return fail(`Table "${name}": field "${key}" is not a Schema`);
     }
     const columnName = typeof naming === "function" ? naming(key) : ((naming as any)?.[key] ?? key);
-    columns[key] = makeColumn(key, columnName, schema, defaults.has(key), json.has(key));
+    columns[key] = makeColumn(
+      key,
+      columnName,
+      schema,
+      defaults.has(key),
+      json.has(key),
+      options.declared?.[key],
+      options.validateReads ?? false,
+    );
   }
   const keys =
     options.primaryKey === undefined
@@ -373,8 +430,10 @@ export const make = <const Name extends string, F extends Fields, const D extend
   }
   return {
     version,
+    rowId: Object.values(columns).find((col) => col.declared?.rowId),
     [TableTypeId]: TableTypeId,
     name,
+    dialect: options.dialect,
     schema: options.schema,
     fields: resolved,
     columns,

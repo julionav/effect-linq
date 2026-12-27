@@ -2,15 +2,15 @@ import { Cause, DateTime, Effect, Exit, Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import { beforeEach, describe, expect, test } from "vite-plus/test";
 import { LinqError, Sql } from "../src/index.ts";
-import { type AuthorId, db, PgLive, truncateW, wdb } from "./schema.ts";
+import { type AuthorId, db, Live, sqlite, truncateW, wdb } from "./schema.ts";
 
 const run = <A, E>(
   effect: Effect.Effect<A, E, SqlClient> | { toArray(): Effect.Effect<A, E, SqlClient> },
 ): Promise<A> =>
-  Effect.runPromise(("toArray" in effect ? effect.toArray() : effect).pipe(Effect.provide(PgLive)));
+  Effect.runPromise(("toArray" in effect ? effect.toArray() : effect).pipe(Effect.provide(Live)));
 
 const exit = <A, E>(effect: Effect.Effect<A, E, SqlClient>) =>
-  Effect.runPromiseExit(effect.pipe(Effect.provide(PgLive)));
+  Effect.runPromiseExit(effect.pipe(Effect.provide(Live)));
 
 const defect = async <A, E>(effect: Effect.Effect<A, E, SqlClient>): Promise<string> => {
   const result = await exit(effect);
@@ -37,7 +37,7 @@ const seed = Effect.gen(function* () {
   ]);
 });
 
-beforeEach(() => run(SqlClient.use((sql) => sql.unsafe(truncateW))));
+beforeEach(() => run(truncateW));
 
 describe("insert", () => {
   test("one row: returns the count, or the row with what the database filled in", async () => {
@@ -538,7 +538,7 @@ describe("writes and Effect SQL", () => {
     expect(await run(wdb.books.count())).toBe(0);
   });
 
-  test("the statements are index-friendly", async () => {
+  test.skipIf(sqlite)("the statements are index-friendly", async () => {
     await run(seed);
     const { sql, params } = wdb.books
       .where((b) => b.id === 2)

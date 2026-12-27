@@ -1,11 +1,10 @@
 /** Paths into JSON columns: `row.settings.owner.name`. */
-import { PgClient } from "@effect/sql-pg";
-import { Effect, Layer, Redacted, Schema } from "effect";
+import { Effect, Layer, Schema } from "effect";
 import { Model } from "effect/schema";
 import { SqlClient } from "effect/sql/SqlClient";
 import { beforeAll, describe, expect, expectTypeOf, test } from "vite-plus/test";
 import { DbContext, entity, LinqError, Sql } from "../src/index.ts";
-import { DATABASE_URL } from "./global-setup.ts";
+import { byDialect, Client, ddl, sqlite } from "./schema.ts";
 
 class Account extends Model.Class<Account>("Account")({
   id: Schema.Number,
@@ -47,9 +46,7 @@ class JsonDb extends DbContext.Service<JsonDb>()("test/JsonDb", {
   ),
 }) {}
 
-const Live = JsonDb.layer.pipe(
-  Layer.provideMerge(PgClient.layer({ url: Redacted.make(DATABASE_URL) })),
-);
+const Live = JsonDb.layer.pipe(Layer.provideMerge(Client));
 
 const run = <A, E>(effect: Effect.Effect<A, E, JsonDb | SqlClient>): Promise<A> =>
   Effect.runPromise(effect.pipe(Effect.provide(Live)) as Effect.Effect<A, E>);
@@ -67,12 +64,11 @@ const accounts = JsonDb.model.accounts;
 beforeAll(async () => {
   await run(
     Effect.gen(function* () {
-      const sql = yield* SqlClient;
-      yield* sql.unsafe(`drop table if exists j_accounts, j_docs`);
-      yield* sql.unsafe(
+      yield* ddl(`drop table if exists j_accounts, j_docs`);
+      yield* ddl(
         `create table j_docs (id int primary key, data jsonb not null, blob jsonb, note json, at int not null default 0)`,
       );
-      yield* sql.unsafe(
+      yield* ddl(
         `create table j_accounts (id int primary key, settings jsonb not null, extra jsonb, legacy json not null)`,
       );
       const db = yield* JsonDb;
@@ -322,7 +318,16 @@ describe("writing JSON values", () => {
       SqlClient.use(
         (sql) =>
           sql.unsafe(
-            `select jsonb_typeof(data), jsonb_typeof(blob), json_typeof(note) from j_docs where id = $1`,
+            byDialect({
+              postgres: `select jsonb_typeof(data), jsonb_typeof(blob), json_typeof(note) from j_docs where id = $1`,
+              // by the names Postgres has for them
+              sqlite: `select ${["data", "blob", "note"]
+                .map(
+                  (name) =>
+                    `(select case value when 'text' then 'string' when 'integer' then 'number' when 'real' then 'number' when 'true' then 'boolean' when 'false' then 'boolean' else value end from (select json_type(${name}) as value))`,
+                )
+                .join(", ")} from j_docs where id = ?1`,
+            }),
             [id],
           ).values,
       ),
@@ -419,7 +424,12 @@ describe("writing JSON values", () => {
 });
 
 describe("containment and keys", () => {
-  test("Sql.jsonContains is @>", async () => {
+  test.runIf(sqlite)("SQLite has no containment", async () => {
+    const query = accounts.where((a) => Sql.jsonContains(a.settings, { plan: "pro" }));
+    await expect(run(query.toArray())).rejects.toThrow(/Sql.jsonContains is Postgres' @>/);
+  });
+
+  test.skipIf(sqlite)("Sql.jsonContains is @>", async () => {
     const query = accounts
       .where((a) => Sql.jsonContains(a.settings, { plan: "pro", owner: { tags: ["admin"] } }))
       .select((a) => a.id);
