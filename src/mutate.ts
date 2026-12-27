@@ -3,9 +3,10 @@
  * there is no change tracking and no unit of work. The rows to change are
  * described by the same queries (and the same lambdas) that read them.
  */
+import type { Dialect } from "./dialect.ts";
 import { fail } from "./errors.ts";
 import { checkScoped, fillScoped, scopedColumns } from "./filters.ts";
-import { compileFrag, type Frag, ident, join, Param } from "./sql.ts";
+import { compileFrag, type Frag, ident, join } from "./sql.ts";
 import type { AnyTable, Column } from "./table.ts";
 import {
   aliased,
@@ -51,7 +52,13 @@ export interface WriteOptions {
 }
 
 /** A plain value as a bind parameter of the column's type. */
-export const bind = (col: Column, value: unknown, typed = true, validated = false): Frag => {
+export const bind = (
+  dialect: Dialect,
+  col: Column,
+  value: unknown,
+  typed = true,
+  validated = false,
+): Frag => {
   // SchemaError propagates: the caller turns it into a typed failure.
   // A value its model already validated only needs encoding, if anything.
   const encoded = validated
@@ -60,9 +67,7 @@ export const bind = (col: Column, value: unknown, typed = true, validated = fals
       : col.encode(value)
     : col.write(value);
   if (encoded === null || encoded === undefined) return "NULL";
-  // `typed: false` where the context gives the parameter the column's own type
-  if (col.wire === "json") return new Param(JSON.stringify(encoded), typed ? "jsonb" : undefined);
-  return new Param(encoded);
+  return dialect.store(col, encoded, typed);
 };
 
 const column = (table: AnyTable, key: string, operator: string): Column =>
@@ -116,9 +121,16 @@ const assignments = (
     }
     if (sym.k === "const") {
       if (sym.value === undefined) continue;
-      out.push({ col, sql: bind(col, sym.value), constant: true });
+      out.push({ col, sql: bind(t.dialect, col, sym.value), constant: true });
     } else {
-      out.push({ col, sql: t.scalar(sym, t.member(target, key)).sql, constant: false });
+      const built = col.wire === "json" && t.isBuilt(sym);
+      out.push({
+        col,
+        sql: built
+          ? t.jsonOf(sym, [(col.schema as any).ast])
+          : t.dialect.assigned(t.scalar(sym, t.member(target, key)), col),
+        constant: false,
+      });
     }
   }
   if (out.length === 0) fail(`${operator}: no column values were given`);
@@ -126,7 +138,7 @@ const assignments = (
   if (extra !== undefined) {
     for (const [col, value] of extra) {
       if (!out.some((item) => item.col === col)) {
-        out.push({ col, sql: bind(col, value), constant: true });
+        out.push({ col, sql: bind(t.dialect, col, value), constant: true });
       }
     }
   }
@@ -142,6 +154,15 @@ const setClause = (items: ReadonlyArray<Assignment>): Frag =>
     ", ",
   );
 
+/** A statement whose result is the number of rows it affected. */
+export const counted = (dialect: Dialect, statement: Frag): Plan =>
+  dialect.counting === undefined
+    ? { ...compileFrag(statement, dialect), count: true, read: () => 0 }
+    : {
+        ...compileFrag([statement, dialect.counting], dialect),
+        read: (rows) => rows.length,
+      };
+
 /**
  * Appends RETURNING (or wraps the statement to count the rows it changed) and
  * builds the plan. `target` is the row as it is after the statement.
@@ -153,8 +174,10 @@ const finish = (
   returning: Returning,
   single: boolean,
 ): Plan => {
-  if (returning === undefined) {
-    return { ...compileFrag(statement), count: true, read: () => 0 };
+  if (returning === undefined) return counted(t.dialect, statement);
+  const { returned } = t.dialect;
+  if (returned !== undefined) {
+    target = { ...target, ref: (col) => returned(target.table, col), navs: new Map() };
   }
   const joins = target.owner.joins.length;
   const columns: Array<Frag> = [];
@@ -167,14 +190,14 @@ const finish = (
       : returning.fn === undefined
         ? target
         : t.apply(returning.fn, [target]);
-  const reader = t.plan(shape, columns, false);
+  const reader = t.plan(shape, columns);
   if (target.owner.joins.length !== joins) {
     fail(
       "returning() cannot follow a to-one relation (RETURNING has no joins); " +
         "return the key and query the relation separately",
     );
   }
-  const compiled = compileFrag([statement, " RETURNING ", aliased(columns)]);
+  const compiled = compileFrag([statement, " RETURNING ", aliased(columns)], t.dialect);
   return {
     ...compiled,
     read: (rows) => {
@@ -188,11 +211,41 @@ const finish = (
 
 // ------------------------------------------------------------------ insert
 
-/** Rows per INSERT statement so that Postgres' 65535 parameter limit holds. */
-export const insertBatchSize = (table: AnyTable): number =>
-  Math.max(1, Math.min(5000, Math.floor(65535 / Math.max(1, table.columnList.length))));
+/** Rows per INSERT statement so that the database's parameter limit holds. */
+export const insertBatchSize = (dialect: Dialect, table: AnyTable): number =>
+  Math.max(1, Math.min(5000, Math.floor(dialect.maxParams / Math.max(1, table.columnList.length))));
+
+/**
+ * The rows of each INSERT statement: as many as the parameter limit allows and,
+ * where the database cannot say DEFAULT for one row, only rows that leave out
+ * the same columns. The order of the rows is kept.
+ */
+export const insertBatches = <A>(
+  dialect: Dialect,
+  table: AnyTable,
+  items: ReadonlyArray<A>,
+  rowOf: (item: A) => unknown,
+): ReadonlyArray<ReadonlyArray<A>> => {
+  const size = insertBatchSize(dialect, table);
+  const unnamed = table.columnList.filter((col) => dialect.defaultValue(table, col) === undefined);
+  const batches: Array<Array<A>> = [];
+  let last: string | undefined;
+  for (const item of items) {
+    const row = rowOf(item) as Record<string, unknown> | null;
+    const leftOut = unnamed
+      .filter((col) => row?.[col.key] === undefined)
+      .map((col) => col.key)
+      .join();
+    const batch = batches.at(-1);
+    if (batch === undefined || batch.length >= size || leftOut !== last) batches.push([item]);
+    else batch.push(item);
+    last = leftOut;
+  }
+  return batches;
+};
 
 export const compileInsert = (
+  dialect: Dialect,
   source: QuerySource,
   rows: ReadonlyArray<unknown>,
   conflict: Conflict | undefined,
@@ -223,8 +276,10 @@ export const compileInsert = (
   }
   // every statement needs a column list; DEFAULT fills in what is left out
   const cols =
-    used.size === 0 ? [table.columnList[0]!] : table.columnList.filter((c) => used.has(c));
-  const t = new Translator(source.scope);
+    used.size === 0
+      ? [table.columnList.find((c) => dialect.defaultValue(table, c)) ?? table.columnList[0]!]
+      : table.columnList.filter((c) => used.has(c));
+  const t = new Translator(dialect, source.scope);
   const alias = t.alias("t");
   const target = t.entity(table, source.rels, alias, new Select(), false);
   const statement: Array<Frag> = [
@@ -241,10 +296,20 @@ export const compileInsert = (
         join(
           cols.map((col) => {
             const value = (row as any)[col.key];
-            if (value === undefined) return "DEFAULT";
+            if (value === undefined) {
+              return (
+                dialect.defaultValue(table, col) ??
+                fail(
+                  `insert(): only some of the rows give "${col.key}" of "${table.name}", which ` +
+                    `takes more than one statement in ${dialect.title}`,
+                )
+              );
+            }
             // a SQL expression such as Sql.now()
-            if (value instanceof Deferred) return t.scalar(t.captured(value)).sql;
-            return bind(col, value, true, validated);
+            if (value instanceof Deferred) {
+              return dialect.assigned(t.scalar(t.captured(value)), col);
+            }
+            return bind(t.dialect, col, value, true, validated);
           }),
           ", ",
         ),
@@ -264,6 +329,7 @@ export const compileInsert = (
  * leaves them out.
  */
 export const compileInsertFrom = (
+  dialect: Dialect,
   source: QuerySource,
   rows: QuerySource,
   conflict: Conflict | undefined,
@@ -272,7 +338,7 @@ export const compileInsertFrom = (
 ): Plan => {
   const table = source.table;
   if (source.ops.length > 0) fail("insertFrom() must be called on a table, not on a query");
-  const t = new Translator(source.scope);
+  const t = new Translator(dialect, source.scope);
   const select = t.build(rows);
   const shape = select.shape;
   if (shape.k !== "object") {
@@ -288,11 +354,10 @@ export const compileInsertFrom = (
     if (sym.k === "const") {
       if (sym.value === undefined) continue;
       cols.push(col);
-      values.push(bind(col, sym.value));
+      values.push(bind(t.dialect, col, sym.value));
     } else {
       cols.push(col);
-      const value = t.scalar(sym);
-      values.push(value.pred && value.nullable ? ["COALESCE(", value.sql, ", FALSE)"] : value.sql);
+      values.push(dialect.assigned(t.scalar(sym), col));
     }
   }
   // the columns a query filter scopes take the filter's parameter
@@ -300,7 +365,7 @@ export const compileInsertFrom = (
     const at = cols.indexOf(col);
     if (at < 0) {
       cols.push(col);
-      values.push(bind(col, value));
+      values.push(bind(t.dialect, col, value));
       continue;
     }
     const sym = shape.props.get(col.key)!;
@@ -315,7 +380,7 @@ export const compileInsertFrom = (
   for (const [col, value] of generated) {
     if (!cols.includes(col)) {
       cols.push(col);
-      values.push(bind(col, value, true, true));
+      values.push(bind(t.dialect, col, value, true, true));
     }
   }
   for (const col of table.columnList) {
@@ -324,6 +389,10 @@ export const compileInsertFrom = (
     }
   }
   if (cols.length === 0) fail("insertFrom(): the projection has no columns");
+  // otherwise SQLite reads ON as the condition of a join
+  if (conflict !== undefined && dialect.conflictNeedsWhere && select.where.length === 0) {
+    select.where.push("TRUE");
+  }
   const alias = t.alias("t");
   const target = t.entity(table, source.rels, alias, new Select(), false);
   const statement: Array<Frag> = [
@@ -409,8 +478,8 @@ interface Scope {
   readonly row: EntitySym;
 }
 
-const scope = (source: QuerySource, operator: string): Scope => {
-  const t = new Translator(source.scope);
+const scope = (dialect: Dialect, source: QuerySource, operator: string): Scope => {
+  const t = new Translator(dialect, source.scope);
   const select = t.build(source);
   const row = select.shape;
   if (row.k !== "entity" || row.table !== source.table || row.nullable) {
@@ -461,13 +530,14 @@ const primaryKey = (table: AnyTable, operator: string): ReadonlyArray<Column> =>
       );
 
 export const compileUpdate = (
+  dialect: Dialect,
   source: QuerySource,
   values: Values,
   returning: Returning,
   options?: WriteOptions,
   onUpdate?: OnUpdateValues,
 ): Plan => {
-  const s = scope(source, "executeUpdate()");
+  const s = scope(dialect, source, "executeUpdate()");
   const { t, select, row } = s;
   const table = source.table;
   const items = assignments(t, values, [row], row, "executeUpdate()", onUpdate);
@@ -511,11 +581,12 @@ export const compileUpdate = (
 };
 
 export const compileDelete = (
+  dialect: Dialect,
   source: QuerySource,
   returning: Returning,
   options?: WriteOptions,
 ): Plan => {
-  const s = scope(source, "executeDelete()");
+  const s = scope(dialect, source, "executeDelete()");
   const { t, select, row } = s;
   const table = source.table;
   if (isDirect(s)) {

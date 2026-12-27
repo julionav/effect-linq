@@ -1,12 +1,12 @@
 /** Regression tests for the defects found in review. */
-import { Cause, Effect, Exit, Option, Schema } from "effect";
+import { Cause, Effect, Exit, Option, Result, Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import { beforeEach, describe, expect, test } from "vite-plus/test";
 import { ConcurrencyError, LinqError } from "../src/index.ts";
 import { session } from "../src/session.ts";
 import { from } from "../src/query.ts";
 import * as Table from "../src/table.ts";
-import { type AuthorId, db as readDb, PgLive, writeDb } from "./schema.ts";
+import { type AuthorId, byDialect, db as readDb, Live, writeDb } from "./schema.ts";
 
 const r = writeDb("r");
 const db = r.db;
@@ -27,10 +27,10 @@ const things = from(Things);
 const run = <A, E>(
   effect: Effect.Effect<A, E, SqlClient> | { toArray(): Effect.Effect<A, E, SqlClient> },
 ): Promise<A> =>
-  Effect.runPromise(("toArray" in effect ? effect.toArray() : effect).pipe(Effect.provide(PgLive)));
+  Effect.runPromise(("toArray" in effect ? effect.toArray() : effect).pipe(Effect.provide(Live)));
 
 const exit = <A, E>(effect: Effect.Effect<A, E, SqlClient>) =>
-  Effect.runPromiseExit(effect.pipe(Effect.provide(PgLive)));
+  Effect.runPromiseExit(effect.pipe(Effect.provide(Live)));
 
 const failure = async <A, E>(effect: Effect.Effect<A, E, SqlClient>): Promise<unknown> => {
   const result = await exit(effect);
@@ -45,8 +45,8 @@ beforeEach(() =>
   run(
     Effect.gen(function* () {
       const sql = yield* SqlClient;
-      yield* sql.unsafe(r.truncate);
-      yield* sql.unsafe("truncate linq_test.r_things");
+      yield* r.truncate;
+      yield* sql.unsafe("delete from linq_test.r_things");
       yield* db.authors.insert([
         { name: "Ada", email: "ada@example.com", age: 36 },
         { name: "Grace", email: "grace@example.com", age: 45, managerId: 1 as AuthorId },
@@ -298,5 +298,34 @@ describe("queries", () => {
     expect(await run(users.where((u) => none.includes(u.managerId)).select((u) => u.id))).toEqual([
       1,
     ]);
+  });
+});
+
+describe("rows that cannot be read", () => {
+  const checked = from(
+    Table.make("r_things", Things.fields, { schema: "linq_test", validateReads: true }),
+  );
+
+  test("toResults() gives the others, and says which one it is", async () => {
+    await run(
+      SqlClient.use((sql) =>
+        sql.unsafe(
+          `insert into linq_test.r_things values (1, 1, '${byDialect({ postgres: "{1}", sqlite: "[1]" })}', null, '[]'), (2, 1, '${byDialect({ postgres: "{1}", sqlite: "[1]" })}', null, '[{"sku": 7}]')`,
+        ),
+      ),
+    );
+    // by default a schema that changes nothing does not run
+    expect((await run(things.where((t) => t.id === 2)))[0]!.items).toEqual([{ sku: 7 }]);
+    const byId = checked.orderBy((t) => t.id);
+    expect(Exit.isFailure(await exit(byId.toArray()))).toBe(true);
+    const [good, bad] = await run(byId.toResults());
+    expect(Result.getOrThrow(good!)).toMatchObject({ id: 1, big: [1n] });
+    expect(Result.isFailure(bad!) && bad.failure).toMatchObject({
+      key: { id: 2 },
+      error: { _tag: "SchemaError" },
+    });
+    // without a table's row there is no key
+    const [, item] = await run(byId.select((t) => t.items).toResults());
+    expect(Result.isFailure(item!) && item.failure.key).toBe(undefined);
   });
 });

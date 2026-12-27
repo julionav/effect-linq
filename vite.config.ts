@@ -16,9 +16,30 @@ export default defineConfig({
     exports: true,
   },
   test: {
-    include: ["tests/**/*.test.ts"],
-    globalSetup: ["tests/global-setup.ts"],
     testTimeout: 30_000,
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: "postgres",
+          include: ["tests/**/*.test.ts"],
+          exclude: ["tests/sqlite/**"],
+          globalSetup: ["tests/global-setup.ts"],
+        },
+      },
+      {
+        // the tests that both databases have to pass, and those of SQLite alone
+        extends: true,
+        test: {
+          name: "sqlite",
+          include: [
+            "tests/{differential,filters,index,insert-from,json,lambda-sql,query,review,session,sharing,sql,upsert,write}.test.ts",
+            "tests/sqlite/**/*.test.ts",
+          ],
+          env: { LINQ_TEST_DIALECT: "sqlite" },
+        },
+      },
+    ],
   },
   lint: {
     options: {

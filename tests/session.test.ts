@@ -3,7 +3,7 @@ import { SqlClient } from "effect/sql/SqlClient";
 import { beforeEach, describe, expect, test } from "vite-plus/test";
 import { ConcurrencyError, LinqError } from "../src/index.ts";
 import { session } from "../src/session.ts";
-import { type AuthorId, PgLive, writeDb } from "./schema.ts";
+import { type AuthorId, byDialect, Live, writeDb } from "./schema.ts";
 
 const s = writeDb("s");
 const db = s.db;
@@ -11,10 +11,10 @@ const db = s.db;
 const run = <A, E>(
   effect: Effect.Effect<A, E, SqlClient> | { toArray(): Effect.Effect<A, E, SqlClient> },
 ): Promise<A> =>
-  Effect.runPromise(("toArray" in effect ? effect.toArray() : effect).pipe(Effect.provide(PgLive)));
+  Effect.runPromise(("toArray" in effect ? effect.toArray() : effect).pipe(Effect.provide(Live)));
 
 const exit = <A, E>(effect: Effect.Effect<A, E, SqlClient>) =>
-  Effect.runPromiseExit(effect.pipe(Effect.provide(PgLive)));
+  Effect.runPromiseExit(effect.pipe(Effect.provide(Live)));
 
 /** The statements an effect sends, in order. */
 const statements = async <A, E>(effect: Effect.Effect<A, E, SqlClient>): Promise<Array<string>> => {
@@ -40,8 +40,7 @@ const books = db.books.orderBy((b) => b.id);
 beforeEach(() =>
   run(
     Effect.gen(function* () {
-      const sql = yield* SqlClient;
-      yield* sql.unsafe(s.truncate);
+      yield* s.truncate;
       yield* db.authors.insert([
         { name: "Ada", email: "ada@example.com", age: 36, balance: 100 },
         { name: "Grace", email: "grace@example.com", age: 45, managerId: 1 as AuthorId },
@@ -78,9 +77,15 @@ describe("tracking", () => {
     );
     expect(sent.length).toBe(2);
     expect(sent[1]).toBe(
-      'UPDATE "linq_test"."s_authors" AS t SET "name" = v."n0", "age" = v."n1" FROM (VALUES ' +
-        '((NULL::"linq_test"."s_authors")."id", (NULL::"linq_test"."s_authors")."name", (NULL::"linq_test"."s_authors")."age"), ' +
-        '($1, $2, $3)) AS v ("k0", "n0", "n1") WHERE t."id" = v."k0"',
+      byDialect({
+        sqlite:
+          'WITH v("k0", "n0", "n1") AS (VALUES (?, ?, ?)) UPDATE "linq_test"."s_authors" AS t ' +
+          'SET "name" = v."n0", "age" = v."n1" FROM v WHERE t."id" = v."k0" RETURNING 1',
+        postgres:
+          'UPDATE "linq_test"."s_authors" AS t SET "name" = v."n0", "age" = v."n1" FROM (VALUES ' +
+          '((NULL::"linq_test"."s_authors")."id", (NULL::"linq_test"."s_authors")."name", (NULL::"linq_test"."s_authors")."age"), ' +
+          '($1, $2, $3)) AS v ("k0", "n0", "n1") WHERE t."id" = v."k0"',
+      }),
     );
     expect(await run(authors.select((a) => [a.name, a.age, a.balance]))).toEqual([
       ["Ada Lovelace", 37, 100],
@@ -229,7 +234,9 @@ describe("generated change detection", () => {
       Effect.gen(function* () {
         const [ada] = yield* uow.load(authors);
         const [engine, numbers] = yield* uow.load(books);
-        ada!.balance = Number.NaN;
+        // SQLite has no NaN
+        const balance = byDialect({ postgres: Number.NaN, sqlite: Number.POSITIVE_INFINITY });
+        ada!.balance = balance;
         expect(uow.changes()[0]!.columns).toEqual(["balance"]);
         yield* uow.saveChanges();
         // NaN !== NaN, but it is not a change
@@ -249,7 +256,9 @@ describe("generated change detection", () => {
         );
       }),
     );
-    expect(await run(authors.select((a) => a.balance).take(1))).toEqual([Number.NaN]);
+    expect(await run(authors.select((a) => a.balance).take(1))).toEqual([
+      byDialect({ postgres: Number.NaN, sqlite: Number.POSITIVE_INFINITY }),
+    ]);
   });
 
   test("without code generation (a CSP, some edge runtimes) the generic path does the same", async () => {
@@ -361,7 +370,12 @@ describe("add and remove", () => {
     expect(
       writes.map((text) => text.match(/(UPDATE|DELETE FROM) "linq_test"."(\w+)"/)![2]),
     ).toEqual(["s_authors", "s_books", "s_authors"]);
-    expect(writes[1]).toContain('($1), ($2)) AS v ("k0") WHERE t."id" = v."k0"');
+    expect(writes[1]).toContain(
+      byDialect({
+        postgres: '($1), ($2)) AS v ("k0") WHERE t."id" = v."k0"',
+        sqlite: 'WITH v("k0") AS (VALUES (?), (?)) DELETE FROM "linq_test"."s_books"',
+      }),
+    );
     expect(await run(authors.select((a) => a.name))).toEqual(["Grace", "Linus"]);
   });
 
@@ -425,7 +439,8 @@ describe("failures", () => {
 
     grace!.email = "grace@example.com";
     expect(await run(uow.saveChanges())).toBe(2);
-    expect(added.id).toBe(5); // the sequence moved on during the failed attempt
+    // the sequence moved on during the failed save, and SQLite's is part of the transaction
+    expect(added.id).toBe(byDialect({ postgres: 5, sqlite: 4 }));
     expect(await run(authors.select((a) => a.name))).toEqual(["Renamed", "Grace", "Linus", "New"]);
   });
 

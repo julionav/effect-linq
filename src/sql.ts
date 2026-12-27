@@ -2,6 +2,8 @@
  * SQL text is assembled as a tree of fragments so that bind parameters can be
  * numbered once, at the end, in the order they appear.
  */
+import type { Dialect } from "./dialect.ts";
+
 export class Param {
   readonly value: unknown;
   /** optional cast appended to the placeholder, e.g. `text` */
@@ -34,7 +36,10 @@ export interface Compiled {
   readonly params: Array<unknown>;
 }
 
-export const compileFrag = (frag: Frag): Compiled => {
+export const compileFrag = (
+  frag: Frag,
+  dialect: Pick<Dialect, "placeholder" | "bind">,
+): Compiled => {
   const params: Array<unknown> = [];
   const seen = new Map<Param, number>();
   let sql = "";
@@ -43,12 +48,13 @@ export const compileFrag = (frag: Frag): Compiled => {
       sql += f;
     } else if (f instanceof Param) {
       let index = seen.get(f);
+      const again = index !== undefined;
       if (index === undefined) {
-        params.push(f.value);
+        params.push(dialect.bind(f.value));
         index = params.length;
         seen.set(f, index);
       }
-      sql += f.cast === undefined ? `$${index}` : `$${index}::${f.cast}`;
+      sql += dialect.placeholder(index, f.cast, again);
     } else {
       for (let i = 0; i < f.length; i++) walk(f[i]!);
     }

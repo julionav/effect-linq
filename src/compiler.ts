@@ -27,6 +27,11 @@ export interface CompileOptions {
   /** Path the reported locations are made relative to. */
   readonly root?: string;
   readonly sourceMap?: boolean;
+  /**
+   * Annotate what is added, for a tool that type checks the output (Bun's
+   * ahead-of-time compiler). For TypeScript sources only.
+   */
+  readonly typed?: boolean;
 }
 
 export interface Diagnostic {
@@ -98,7 +103,14 @@ const TREES = "__linq_a";
 // Function declarations, so that they are usable before the module body has
 // run (a function hoisted out of an import cycle may reach a query early).
 // `n` restores the name a `const helper = (row) => ...` would have inferred.
-const helperSource = (trees: string): string =>
+const helperSource = (trees: string, typed: boolean): string =>
+  typed
+    ? // `F` is inferred from where the lambda stands, so its parameters keep their types
+      `function ${HELPER}<F>(f: F, i: number, c: any, n?: string): F { (f as any)[Symbol.for("effect-linq/quote")] = { ast: ${TREES}()[i], captures: c }; ` +
+      `if (n) Object.defineProperty(f, "name", { value: n, configurable: true }); return f; } ` +
+      `function ${TREES}(): any { return (${TREES} as any).v ??= [${trees}]; }`
+    : untypedHelperSource(trees);
+const untypedHelperSource = (trees: string): string =>
   `function ${HELPER}(f, i, c, n) { f[Symbol.for("effect-linq/quote")] = { ast: ${TREES}()[i], captures: c }; ` +
   `if (n) Object.defineProperty(f, "name", { value: n, configurable: true }); return f; } ` +
   `function ${TREES}() { return ${TREES}.v ??= [${trees}]; }`;
@@ -1060,7 +1072,7 @@ export const compile = (
       .map((thunk) =>
         thunk.param === undefined
           ? `() => (${render(thunk.start, thunk.end, site)})`
-          : `(${thunk.param}) => (${thunk.param}${render(thunk.start, thunk.end, site)})`,
+          : `(${thunk.param}${options.typed ? ": any" : ""}) => (${thunk.param}${render(thunk.start, thunk.end, site)})`,
       )
       .join(", ");
     const name = site.name === undefined ? "" : `, ${JSON.stringify(site.name)}`;
@@ -1087,7 +1099,7 @@ export const compile = (
 
   // The hoisted declarations go after the hashbang and the directive prologue,
   // without adding a line, so that line numbers stay those of the source.
-  const prelude = helperSource(hoisted.join(", "));
+  const prelude = helperSource(hoisted.join(", "), options.typed === true);
   let insertAt = 0;
   if (program.hashbang) {
     insertAt = program.hashbang.end;

@@ -1,6 +1,7 @@
-import { Cause, Effect, Option, Schema } from "effect";
+import { Cause, Effect, Option, type Result, Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
+import { type Dialect, dialectFor, dialectOf } from "./dialect.ts";
 import { LinqError } from "./errors.ts";
 import { type FilterScope, fillScoped } from "./filters.ts";
 import { type Quote, QuoteSymbol } from "./ir.ts";
@@ -10,7 +11,7 @@ import {
   compileInsertFrom,
   compileUpdate,
   type Conflict,
-  insertBatchSize,
+  insertBatches,
   type OnUpdateValues,
   type Returning,
   type Values,
@@ -251,43 +252,55 @@ const subquery = <X extends object>(source: QuerySource, terminal: Terminal, eff
 const run = <A>(source: QuerySource, terminal: Terminal): QueryEffect<A> =>
   onClient(
     source.client,
-    runPlan(() => compileQuery(source, terminal)),
+    runPlan(source.table, (dialect) => compileQuery(dialect, source, terminal)),
   );
 
-export const runPlan = <A>(compile: () => Plan): QueryEffect<A> =>
-  Effect.suspend(() => {
+/** A row that `toResults()` could not read. */
+export interface UnreadableRow {
+  /** the primary key, when the query selects a table's rows and the key can be read */
+  readonly key: Readonly<Record<string, unknown>> | undefined;
+  /** a `SchemaError`, or why the stored value is none of the column's type */
+  readonly error: unknown;
+}
+
+/** Runs a statement on the environment's client, which knows its dialect. */
+export const runPlan = <A>(table: AnyTable, compile: (dialect: Dialect) => Plan): QueryEffect<A> =>
+  SqlClient.use((sql) => {
     let plan: Plan;
     try {
-      plan = compile();
+      plan = compile(dialectFor(table, sql));
     } catch (error) {
       // a value that does not match its column's schema is a typed failure
       return Schema.isSchemaError(error) ? Effect.fail(error) : Effect.die(error);
     }
-    if (plan.count) {
-      // a write that returns nothing: the count is in the driver's command result
-      return SqlClient.use((sql) =>
-        Effect.map(sql.unsafe(plan.sql, plan.params as Array<unknown>).raw, (result) => {
-          const count = (result as { readonly rowCount?: unknown } | null)?.rowCount;
-          if (typeof count !== "number") {
-            throw new LinqError("the driver did not report how many rows the statement affected");
-          }
-          return count as A;
-        }),
-      );
-    }
-    return SqlClient.use((sql) =>
-      Effect.flatMap(
-        sql.unsafe(plan.sql, plan.params as Array<unknown>).values,
-        (rows): Effect.Effect<A, Schema.SchemaError> => {
-          try {
-            return Effect.succeed(plan.read(rows) as A);
-          } catch (error) {
-            return Schema.isSchemaError(error) ? Effect.fail(error) : Effect.die(error);
-          }
-        },
-      ),
-    );
+    return execPlan<A>(sql, plan);
   });
+
+export const execPlan = <A>(
+  sql: SqlClient,
+  plan: Plan,
+): Effect.Effect<A, SqlError | Schema.SchemaError> => {
+  if (plan.count) {
+    // a write that returns nothing: the count is in the driver's command result
+    return Effect.map(sql.unsafe(plan.sql, plan.params as Array<unknown>).raw, (result) => {
+      const count = (result as { readonly rowCount?: unknown } | null)?.rowCount;
+      if (typeof count !== "number") {
+        throw new LinqError("the driver did not report how many rows the statement affected");
+      }
+      return count as A;
+    });
+  }
+  return Effect.flatMap(
+    sql.unsafe(plan.sql, plan.params as Array<unknown>).values,
+    (rows): Effect.Effect<A, Schema.SchemaError> => {
+      try {
+        return Effect.succeed(plan.read(rows) as A);
+      } catch (error) {
+        return Schema.isSchemaError(error) ? Effect.fail(error) : Effect.die(error);
+      }
+    },
+  );
+};
 
 // ------------------------------------------------------------------ writes
 
@@ -361,15 +374,15 @@ export type InsertOne<T, W, Env = SqlClient> = WriteEffect<number, Env> &
   };
 
 const mutation = (
-  client: SqlClient | undefined,
-  compile: (returning: Returning) => Plan,
+  { client, table }: QuerySource,
+  compile: (dialect: Dialect, returning: Returning) => Plan,
   run: (returning: Returning) => QueryEffect<unknown> = (returning) =>
-    runPlan(() => compile(returning)),
+    runPlan(table, (dialect) => compile(dialect, returning)),
 ): any => {
   const make = (returning: Returning) =>
     Object.assign(onClient(client, run(returning)), {
       toSql: () => {
-        const plan = compile(returning);
+        const plan = compile(dialectFor(table, client), returning);
         return { sql: plan.sql, params: plan.params };
       },
     });
@@ -388,8 +401,8 @@ const insertRows = (
   conflict: Conflict | undefined,
   single: boolean,
 ): any => {
-  const compile = (returning: Returning, batch = input, validated = false) =>
-    compileInsert(source, batch, conflict, returning, single, validated);
+  const compile = (dialect: Dialect, returning: Returning, batch = input, validated = false) =>
+    compileInsert(dialect, source, batch, conflict, returning, single, validated);
   const model = source.table.model;
   const run = (returning: Returning): QueryEffect<unknown> =>
     Effect.suspend(() => {
@@ -413,25 +426,24 @@ const insertRows = (
     rows: ReadonlyArray<unknown>,
     validated = false,
   ): QueryEffect<unknown> => {
-    const size = insertBatchSize(source.table);
     const one = (batch: ReadonlyArray<unknown>) =>
-      runPlan<any>(() => compile(returning, batch, validated));
+      runPlan<any>(source.table, (dialect) => compile(dialect, returning, batch, validated));
     if (rows.length === 0) return Effect.succeed(returning === undefined ? 0 : []);
-    if (rows.length <= size) return one(rows);
-    // too many bind parameters for one statement: several, atomically
-    const batches: Array<ReadonlyArray<unknown>> = [];
-    for (let i = 0; i < rows.length; i += size) batches.push(rows.slice(i, i + size));
-    return SqlClient.use((sql) =>
-      sql.withTransaction(
+    if (rows.length === 1) return one(rows);
+    return SqlClient.use((sql) => {
+      const batches = insertBatches(dialectOf(sql), source.table, rows, (row) => row);
+      if (batches.length === 1) return one(rows);
+      // too much for one statement: several, atomically
+      return sql.withTransaction(
         Effect.map(Effect.forEach(batches, one), (results) =>
           returning === undefined
             ? results.reduce((total: number, count: number) => total + count, 0)
             : results.flat(),
         ),
-      ),
-    );
+      );
+    });
   };
-  return mutation(source.client, compile, run);
+  return mutation(source, compile, run);
 };
 
 /** `onConflictDoNothing` and `onConflictDoUpdate` of an insert. */
@@ -686,6 +698,14 @@ export class Query<T, W = never, Env = SqlClient> implements QuerySource, Operat
     return execute(this, { k: "all" }) as never;
   }
 
+  /**
+   * The rows, each apart: one that does not match its schema is a failure in
+   * its place, with its primary key, instead of failing the query.
+   */
+  toResults(): Run<Env, Array<Result.Result<Materialize<T>, UnreadableRow>>> {
+    return run(this, { k: "results" }) as never;
+  }
+
   [Symbol.iterator](): Effect.EffectIterator<Run<Env, Array<Materialize<T>>>> {
     return this.toArray()[Symbol.iterator]();
   }
@@ -794,20 +814,29 @@ export class Query<T, W = never, Env = SqlClient> implements QuerySource, Operat
     const statement = (conflict: Conflict | undefined): any => {
       const generated = this.table.model?.onInsert ?? [];
       if (generated.length === 0) {
-        return mutation(this.client, (returning) =>
-          compileInsertFrom(this, source, conflict, returning),
+        return mutation(this, (dialect, returning) =>
+          compileInsertFrom(dialect, this, source, conflict, returning),
         );
       }
       const fresh = Effect.forEach(generated, ({ col, make }) =>
         Effect.map(make, (value) => [col, value] as const),
       );
       return mutation(
-        this.client,
-        (returning) =>
-          compileInsertFrom(this, source, conflict, returning, Effect.runSync(fresh) as never),
+        this,
+        (dialect, returning) =>
+          compileInsertFrom(
+            dialect,
+            this,
+            source,
+            conflict,
+            returning,
+            Effect.runSync(fresh) as never,
+          ),
         (returning) =>
           Effect.flatMap(fresh, (extra) =>
-            runPlan(() => compileInsertFrom(this, source, conflict, returning, extra)),
+            runPlan(this.table, (dialect) =>
+              compileInsertFrom(dialect, this, source, conflict, returning, extra),
+            ),
           ),
       );
     };
@@ -832,8 +861,8 @@ export class Query<T, W = never, Env = SqlClient> implements QuerySource, Operat
     const assigned = values(set, "executeUpdate");
     const onUpdate = this.table.model?.onUpdate ?? [];
     if (onUpdate.length === 0) {
-      return mutation(this.client, (returning) =>
-        compileUpdate(this, assigned, returning, options),
+      return mutation(this, (dialect, returning) =>
+        compileUpdate(dialect, this, assigned, returning, options),
       );
     }
     // the model refreshes some columns on every update (Model.DateTimeUpdate)
@@ -841,24 +870,33 @@ export class Query<T, W = never, Env = SqlClient> implements QuerySource, Operat
       Effect.map(make, (value) => [col, value] as const),
     );
     return mutation(
-      this.client,
-      (returning) =>
-        compileUpdate(this, assigned, returning, options, Effect.runSync(fresh) as OnUpdateValues),
+      this,
+      (dialect, returning) =>
+        compileUpdate(
+          dialect,
+          this,
+          assigned,
+          returning,
+          options,
+          Effect.runSync(fresh) as OnUpdateValues,
+        ),
       (returning) =>
         Effect.flatMap(fresh, (extra) =>
-          runPlan(() => compileUpdate(this, assigned, returning, options, extra)),
+          runPlan(this.table, (dialect) =>
+            compileUpdate(dialect, this, assigned, returning, options, extra),
+          ),
         ),
     );
   }
 
   /** Deletes every row of this query in one statement, without loading them. */
   executeDelete(this: Writable<this, W>, options?: WriteOptions): Mutation<T, W, Env> {
-    return mutation(this.client, (returning) => compileDelete(this, returning, options));
+    return mutation(this, (dialect, returning) => compileDelete(dialect, this, returning, options));
   }
 
   /** The SQL this query runs, for logging and tests. Throws if it cannot be translated. */
   toSql(): { readonly sql: string; readonly params: ReadonlyArray<unknown> } {
-    const plan = compileQuery(this, { k: "all" });
+    const plan = compileQuery(dialectFor(this.table, this.client), this, { k: "all" });
     return { sql: plan.sql, params: plan.params };
   }
 }

@@ -16,10 +16,12 @@
 import { Cause, Data, Effect, Equal, Option, Schema } from "effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
+import { type Dialect, dialectFor } from "./dialect.ts";
 import { fail, LinqError } from "./errors.ts";
 import { checkScoped, type FilterScope, sameScope, scopedColumns } from "./filters.ts";
-import { bind, compileInsert, insertBatchSize } from "./mutate.ts";
+import { bind, compileInsert, counted, insertBatches } from "./mutate.ts";
 import {
+  execPlan,
   type IsOpaque,
   type Leaf,
   type Materialize,
@@ -28,17 +30,9 @@ import {
   type QueryEffect,
   runPlan,
 } from "./query.ts";
-import { compileFrag, type Frag, ident, join } from "./sql.ts";
+import { type Frag, join } from "./sql.ts";
 import type { AnyTable, Column, InsertOf, RowOf } from "./table.ts";
-import {
-  callable,
-  compileQuery,
-  type Op,
-  type Plan,
-  Select,
-  tableName,
-  Translator,
-} from "./translate.ts";
+import { callable, compileQuery, type Op, type Plan, Select, Translator } from "./translate.ts";
 
 /** A row was changed or deleted by someone else since this session read it. */
 export class ConcurrencyError extends Data.TaggedError("ConcurrencyError")<{
@@ -511,7 +505,7 @@ interface Statement {
   readonly done: (result: any) => ConcurrencyError | undefined;
 }
 
-const MAX_PARAMS = 60_000;
+const maxParams = (dialect: Dialect): number => Math.min(60_000, dialect.maxParams);
 
 const chunks = <A>(items: ReadonlyArray<A>, size: number): Array<ReadonlyArray<A>> => {
   if (items.length <= size) return [items];
@@ -520,42 +514,16 @@ const chunks = <A>(items: ReadonlyArray<A>, size: number): Array<ReadonlyArray<A
   return out;
 };
 
-/** A statement whose result is the number of rows it affected. */
-const counted = (statement: Frag): Plan => ({
-  ...compileFrag(statement),
-  count: true,
-  read: () => 0,
-});
-
 const one = (table: AnyTable): bigint | number => (table.version?.type === "bigint" ? 1n : 1);
 
 /** The columns that identify the row as it was read: the key, and the version if any. */
 const identity = (table: AnyTable): ReadonlyArray<Column> =>
   table.version === undefined ? table.primaryKey : [...table.primaryKey, table.version];
 
-/**
- * A VALUES list whose first row is typed NULLs taken from the table's row
- * type, which gives every parameter its column's type without naming it.
- */
-const valuesList = (
-  table: AnyTable,
-  columns: ReadonlyArray<Column>,
-  rows: ReadonlyArray<Frag>,
-): Frag => {
-  const name = tableName(table);
-  return [
-    "(VALUES (",
-    columns.map((col) => `(NULL::${name}).${ident(col.name)}`).join(", "),
-    "), ",
-    join(rows, ", "),
-    ")",
-  ];
-};
-
 /** The conditions of the table's query filters, over the row `t` of a statement. */
-const filtersOf = (table: AnyTable, scope: FilterScope): Array<Frag> => {
+const filtersOf = (dialect: Dialect, table: AnyTable, scope: FilterScope): Array<Frag> => {
   if (table.filters === undefined || table.filters.length === 0) return [];
-  const t = new Translator(scope);
+  const t = new Translator(dialect, scope);
   return t
     .filters(t.entity(table, undefined, "t", new Select(), false))
     .map((frag) => [" AND ", frag]);
@@ -563,6 +531,7 @@ const filtersOf = (table: AnyTable, scope: FilterScope): Array<Frag> => {
 
 /** One UPDATE for many rows: the new values are joined on the primary key. */
 const updateStatement = (
+  dialect: Dialect,
   table: AnyTable,
   changed: ReadonlyArray<Column>,
   refs: ReadonlyArray<Ref>,
@@ -574,50 +543,51 @@ const updateStatement = (
     const entity = entityOf(ref);
     const values: Array<Frag> = [];
     // keys are compared with what was read: the snapshot, not the row
-    for (const col of keys) values.push(bind(col, ref.store.original(ref.slot, col), false));
-    for (const col of changed) values.push(bind(col, entity[col.key], false));
+    for (const col of keys) {
+      values.push(bind(dialect, col, ref.store.original(ref.slot, col), false));
+    }
+    for (const col of changed) values.push(bind(dialect, col, entity[col.key], false));
     return ["(", join(values, ", "), ")"];
   });
-  const sets = changed.map((col, i) => `${ident(col.name)} = v.${ident(`n${i}`)}`);
-  if (version !== undefined && !changed.includes(version)) {
-    sets.push(`${ident(version.name)} = t.${ident(version.name)} + 1`);
-  }
-  return counted([
-    "UPDATE ",
-    tableName(table),
-    " AS t SET ",
-    sets.join(", "),
-    " FROM ",
-    valuesList(table, [...keys, ...changed], rows),
-    " AS v (",
-    [...keys.map((_, i) => ident(`k${i}`)), ...changed.map((_, i) => ident(`n${i}`))].join(", "),
-    ") WHERE ",
-    keys.map((col, i) => `t.${ident(col.name)} = v.${ident(`k${i}`)}`).join(" AND "),
-    ...filtersOf(table, scope),
-  ]);
+  return counted(
+    dialect,
+    dialect.updateRows({
+      table,
+      keys,
+      changed,
+      rows,
+      increment: version === undefined || changed.includes(version) ? undefined : version,
+      filters: filtersOf(dialect, table, scope),
+    }),
+  );
 };
 
-const deleteStatement = (table: AnyTable, refs: ReadonlyArray<Ref>, scope: FilterScope): Plan => {
+const deleteStatement = (
+  dialect: Dialect,
+  table: AnyTable,
+  refs: ReadonlyArray<Ref>,
+  scope: FilterScope,
+): Plan => {
   const keys = identity(table);
   const rows = refs.map((ref): Frag => [
     "(",
     join(
-      keys.map((col) => bind(col, ref.store.original(ref.slot, col), false)),
+      keys.map((col) => bind(dialect, col, ref.store.original(ref.slot, col), false)),
       ", ",
     ),
     ")",
   ]);
-  return counted([
-    "DELETE FROM ",
-    tableName(table),
-    " AS t USING ",
-    valuesList(table, keys, rows),
-    " AS v (",
-    keys.map((_, i) => ident(`k${i}`)).join(", "),
-    ") WHERE ",
-    keys.map((col, i) => `t.${ident(col.name)} = v.${ident(`k${i}`)}`).join(" AND "),
-    ...filtersOf(table, scope),
-  ]);
+  return counted(
+    dialect,
+    dialect.deleteRows({
+      table,
+      keys,
+      changed: [],
+      rows,
+      increment: undefined,
+      filters: filtersOf(dialect, table, scope),
+    }),
+  );
 };
 
 const grouped = <K, V>(items: Iterable<V>, key: (item: V) => K): Map<K, Array<V>> => {
@@ -685,9 +655,9 @@ export class Session<Env = SqlClient> {
   /** Runs the query and tracks every table row in its result. */
   load<T>(query: Query<T, any, any>): QueryEffect<Array<Tracked<Materialize<T>>>, never, Env> {
     return this.run(
-      runPlan(() => {
+      runPlan(query.table, (dialect) => {
         this.adopt(query.scope);
-        return compileQuery(query, { k: "all" }, this.materialize);
+        return compileQuery(dialect, query, { k: "all" }, this.materialize);
       }),
     );
   }
@@ -706,9 +676,9 @@ export class Session<Env = SqlClient> {
   ): QueryEffect<Option.Option<Tracked<Materialize<T>>>, never, Env> {
     return this.run(
       Effect.map(
-        runPlan<Array<any>>(() => {
+        runPlan<Array<any>>(query.table, (dialect) => {
           this.adopt(query.scope);
-          return compileQuery(query, { k: "first" }, this.materialize);
+          return compileQuery(dialect, query, { k: "first" }, this.materialize);
         }),
         (rows) => (rows.length === 0 ? Option.none() : Option.some(rows[0])),
       ),
@@ -762,7 +732,9 @@ export class Session<Env = SqlClient> {
         };
         const source = { table: target, rels: table.rels, ops: [where], scope: this.scope };
         return Effect.map(
-          runPlan<Array<any>>(() => compileQuery(source, { k: "first" }, this.materialize)),
+          runPlan<Array<any>>(source.table, (dialect) =>
+            compileQuery(dialect, source, { k: "first" }, this.materialize),
+          ),
           (rows) => (rows.length === 0 ? Option.none() : Option.some(rows[0])),
         );
       }) as never,
@@ -963,11 +935,11 @@ export class Session<Env = SqlClient> {
     SqlError | Schema.SchemaError | ConcurrencyError,
     SqlClient
   > {
-    return Effect.suspend(() => {
+    return SqlClient.use((sql) => {
       let statements: Array<Statement>;
       const commit: Array<() => void> = [];
       try {
-        statements = this.plan(commit);
+        statements = this.plan((table) => dialectFor(table, sql), commit);
       } catch (error) {
         return Schema.isSchemaError(error) ? Effect.fail(error) : Effect.die(error);
       }
@@ -977,7 +949,7 @@ export class Session<Env = SqlClient> {
         statements,
         (statement) =>
           Effect.flatMap(
-            runPlan<any>(() => statement.plan),
+            execPlan<any>(sql, statement.plan),
             (result): Effect.Effect<void, ConcurrencyError> => {
               const error = statement.done(result);
               if (error !== undefined) return Effect.fail(error);
@@ -987,18 +959,19 @@ export class Session<Env = SqlClient> {
           ),
         { discard: true },
       );
-      return SqlClient.use((sql) =>
-        // always a transaction: a row-count check that fails must undo its own statement
-        Effect.map(sql.withTransaction(run), () => {
-          // only now is the session's view of the database moved forward
-          for (const apply of commit) apply();
-          return total;
-        }),
-      );
+      // always a transaction: a row-count check that fails must undo its own statement
+      return Effect.map(sql.withTransaction(run), () => {
+        // only now is the session's view of the database moved forward
+        for (const apply of commit) apply();
+        return total;
+      });
     });
   }
 
-  private plan(commit: Array<() => void>): Array<Statement> {
+  private plan(
+    dialectOf: (table: AnyTable) => Dialect,
+    commit: Array<() => void>,
+  ): Array<Statement> {
     const statements: Array<Statement> = [];
     const stale = (
       table: AnyTable,
@@ -1010,8 +983,9 @@ export class Session<Env = SqlClient> {
     // inserts: one statement per table, returning what the database filled in
     for (const [store, pending] of grouped(this.added, (item) => item.store)) {
       const table = store.table;
+      const dialect = dialectOf(table);
       const source = { table, rels: undefined, ops: [], scope: this.scope };
-      for (const batch of chunks(pending, insertBatchSize(table))) {
+      for (const batch of insertBatches(dialect, table, pending, (item) => item.entity)) {
         // Only what the database decided has to come back: the key, and the
         // columns some row left for it to fill in.
         const needed = table.columnList.filter(
@@ -1021,6 +995,7 @@ export class Session<Env = SqlClient> {
             batch.some((item) => item.entity[col.key] === undefined),
         );
         const plan = compileInsert(
+          dialect,
           source,
           batch.map((item) => item.entity),
           undefined,
@@ -1060,6 +1035,7 @@ export class Session<Env = SqlClient> {
       cols.length === 1 ? cols[0]!.key : cols.map((col) => col.key).join("\u0000");
     for (const [store, items] of grouped(this.modified(), (item) => item.ref.store)) {
       const table = store.table;
+      const dialect = dialectOf(table);
       const version = table.version;
       for (const group of grouped(items, (item) => signature(item.cols)).values()) {
         const cols = group[0]!.cols;
@@ -1078,10 +1054,10 @@ export class Session<Env = SqlClient> {
           }
         }
         const width = identity(table).length + cols.length;
-        for (const batch of chunks(group, Math.max(1, Math.floor(MAX_PARAMS / width)))) {
+        for (const batch of chunks(group, Math.max(1, Math.floor(maxParams(dialect) / width)))) {
           const refs = batch.map((item) => item.ref);
           statements.push({
-            plan: updateStatement(table, cols, refs, this.scope),
+            plan: updateStatement(dialect, table, cols, refs, this.scope),
             done: (count: number) => {
               if (count !== refs.length) return stale(table, "update", refs.length, count);
               commit.push(() => {
@@ -1102,9 +1078,10 @@ export class Session<Env = SqlClient> {
     // deletes: one statement per table
     for (const [store, refs] of grouped(this.removed, (ref) => ref.store)) {
       const table = store.table;
-      for (const batch of chunks(refs, Math.floor(MAX_PARAMS / identity(table).length))) {
+      const dialect = dialectOf(table);
+      for (const batch of chunks(refs, Math.floor(maxParams(dialect) / identity(table).length))) {
         statements.push({
-          plan: deleteStatement(table, batch, this.scope),
+          plan: deleteStatement(dialect, table, batch, this.scope),
           done: (count: number) => {
             if (count !== batch.length) return stale(table, "delete", batch.length, count);
             commit.push(() => {

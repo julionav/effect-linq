@@ -508,3 +508,12 @@ describe("the text check that decides whether a file is parsed", () => {
     }
   });
 });
+
+test("typed: what is added to a TypeScript source is annotated, and does the same", () => {
+  const source = `q.where((u: any) => u.age > min && names.includes(u.name))`;
+  const typed = compile(source, "/app/src/file.ts", { typed: true })!.code;
+  const plain = compile(source, "/app/src/file.ts")!.code;
+  expect(typed).toContain("function __linq_q<F>(f: F, i: number, c: any, n?: string): F");
+  expect(typed.split("\n").length).toBe(plain.split("\n").length);
+  expect(plain).not.toContain("<F>");
+});

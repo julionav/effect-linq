@@ -4,10 +4,10 @@ import { describe, expect, test } from "vite-plus/test";
 import { LinqError, quote, Sql } from "../src/index.ts";
 import { from } from "../src/query.ts";
 import * as Table from "../src/table.ts";
-import { db, PgLive, Posts, type UserId, Users } from "./schema.ts";
+import { db, Live, Posts, sqlite, type UserId, Users } from "./schema.ts";
 
 const run = <A, E>(effect: Effect.Effect<A, E, SqlClient>): Promise<A> =>
-  Effect.runPromise(effect.pipe(Effect.provide(PgLive)));
+  Effect.runPromise(effect.pipe(Effect.provide(Live)));
 
 const names = (query: { toArray(): Effect.Effect<Array<{ name: string }>, any, SqlClient> }) =>
   run(query.toArray()).then((rows) => rows.map((row) => row.name));
@@ -365,7 +365,13 @@ describe("projection", () => {
     ).toEqual([0, 86_400_000]);
   });
 
-  test("custom SQL functions", async () => {
+  test.runIf(sqlite)("custom SQL functions of SQLite", async () => {
+    const quoted = Sql.fn<[text: string], string>("quote", "string");
+    expect(await run(byId.select((u) => quoted(u.name)).first())).toBe("'Ada'");
+    expect(await names(byId.where((u) => quoted(u.name) === quoted("Ada")))).toEqual(["Ada"]);
+  });
+
+  test.skipIf(sqlite)("custom SQL functions", async () => {
     const initcap = Sql.fn<[text: string], string>("initcap", "string");
     const md5 = Sql.fn<[text: string], string>("md5", "string");
     expect(await run(byId.select((u) => initcap(u.email)).first())).toBe("Ada@Example.Com");

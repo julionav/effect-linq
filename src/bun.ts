@@ -72,6 +72,7 @@ export const linq = (options: LinqBunOptions = {}): LinqBunPlugin => {
         const result = compile(source, path, {
           root,
           sourceMap: false,
+          typed: loader === "ts" || loader === "tsx",
           methods: options.methods,
           functions: options.functions,
         });

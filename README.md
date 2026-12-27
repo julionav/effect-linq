@@ -3,7 +3,7 @@
 LINQ to SQL for TypeScript, in the style of EF Core, on top of
 [Effect SQL](https://effect.website). Entities are Effect models, the context is an Effect
 service, and queries are plain lambdas, compiled to expression trees at build time and translated
-to Postgres at run time.
+to SQL for Postgres or SQLite at run time.
 
 ```ts
 const minAge = 18;
@@ -29,14 +29,14 @@ const rows = yield * query;
 Writes come in two styles: explicit statements (`insert`, `executeUpdate`, `executeDelete`), and
 opt-in [change tracking](#change-tracking) through a session (`load`, assign, `saveChanges`).
 
-Status: early (0.x), published to npm as `@blitz/effect-linq`. Postgres only. What changed in each
-release is in [CHANGELOG.md](CHANGELOG.md).
+Status: early (0.x), published to npm as `@blitz/effect-linq`. Postgres, and
+[SQLite](#sqlite). What changed in each release is in [CHANGELOG.md](CHANGELOG.md).
 See [Benchmarks](#benchmarks), [What is proven](#what-is-proven) and [Limitations](#limitations).
 
 ## Setup
 
-Requirements: Effect 4.1 or later (`effect` and `@effect/sql-pg`), Postgres, and one of: a build
-that can run a Vite/Rollup-style plugin, Bun, or Node 22.15 or later.
+Requirements: Effect 4.1 or later (`effect` and `@effect/sql-pg`, or a [SQLite](#sqlite) client),
+and one of: a build that can run a Vite/Rollup-style plugin, Bun, or Node 22.15 or later.
 
 ```sh
 bun add @blitz/effect-linq effect @effect/sql-pg
@@ -102,6 +102,9 @@ if (!result.success) {
   process.exit(1);
 }
 ```
+
+`compile: { outfile, aot: true }` works too: Bun's ahead-of-time compiler checks the types of what
+the plugin returns, so what the plugin adds to a TypeScript file is typed.
 
 Whichever way the code is compiled, a file is only parsed when its text shows a call of a query
 operator with a function in it. On a 1,739-file, 9.7 MB server that leaves 167 files to parse and
@@ -193,7 +196,7 @@ A relation given by `foreignKey` also becomes a foreign key constraint in migrat
 
 As with `services.AddDbContext<AppDb>(...)` in EF Core, the context is installed once, at the
 composition root. This is the only place the rest of Effect SQL appears: the context's layer
-goes on top of any Effect SQL Postgres client.
+goes on top of any Effect SQL client for Postgres or [SQLite](#sqlite).
 
 ```ts
 import { PgClient } from "@effect/sql-pg";
@@ -242,7 +245,7 @@ export class Accounts extends Context.Service<Accounts, { … }>()("app/Accounts
 | `db.users`, `db.posts`, … | queries and writes                                                           |
 | `db.session()`            | a unit of work with [change tracking](#change-tracking)                      |
 | `db.transaction(effect)`  | runs effects in one transaction; statements and session saves both take part |
-| `AppDb.layer`             | the layer that provides the context, given a Postgres client                 |
+| `AppDb.layer`             | the layer that provides the context, given a client                          |
 | `AppDb.model`             | the model without a connection, for migrations and shared expressions        |
 | `AppDb.on(client)`        | the context bound to a client known only at run time (see below)             |
 
@@ -393,8 +396,11 @@ On a query only: `distinctBy(key)`, `union(other)` / `concat(other)`, and `forUp
 
 Terminal (each returns an Effect; inside a lambda they are subqueries):
 
-`yield* query` / `toArray()` · `first()` · `firstOption()` · `count()` · `any()` · `all()` · `sum()` ·
+`yield* query` / `toArray()` · `toResults()` · `first()` · `firstOption()` · `count()` · `any()` · `all()` · `sum()` ·
 `min()` · `max()` · `average()`
+
+`toResults()` gives each row apart, as a `Result`: a row that does not match its schema is a failure
+in its place, with its primary key, where `toArray()` fails as a whole.
 
 Also `toSql()` for logging, `quote(fn)` to keep an expression in a variable, and
 `query.asMany()` to use any query as a subquery.
@@ -546,6 +552,94 @@ configured with `hasColumnType("jsonb")` (or `"json"`). Objects, arrays, numbers
 stored as such, and a string is stored as a JSON string, never parsed as JSON text. A path into a
 `Schema.Json` column is untyped, as for `Schema.Unknown`.
 
+An update sets single keys as JavaScript would, by spreading the value first. The rest stays as it
+is stored, and nothing is read into the application:
+
+```ts
+db.accounts
+  .where((a) => a.id === id)
+  .executeUpdate((a) => ({
+    settings: { ...a.settings, plan: "pro", owner: { ...a.settings.owner, name: a.name } },
+  }));
+// Postgres: settings || jsonb_build_object('plan', …, 'owner', …)
+// SQLite:   json_set(settings, '$."plan"', …, '$."owner"', …)
+```
+
+- The new values are constants, which are encoded by the schema of their key, or come from the row.
+  Objects and arrays can be built from both.
+- `undefined` removes the key. A value that is null, or no object, is spread as `{}`.
+- It works in `executeUpdate` and `onConflictDoUpdate`, not in `select`.
+
+## SQLite
+
+The same models, queries, writes and sessions run on SQLite 3.42 or later, through
+`@effect/sql-sqlite-bun` or `@effect/sql-sqlite-node`. Statements follow the client they run on.
+The context says `sqlite` for what has no client, which is migrations and `toSql()`:
+
+```ts
+class Note extends Model.Class<Note>("Note")({
+  id: Schema.String,
+  tags: Schema.Array(Schema.String),
+  pinned: Schema.Boolean,
+  at: Schema.Date,
+  nr: Model.GeneratedByDb(Schema.Int),
+}) {}
+
+export class AppDb extends DbContext.Service<AppDb>()(
+  "app/AppDb",
+  { notes: entity(Note, (e) => e.property("nr", (p) => p.isRowId())) },
+  { dialect: "sqlite" },
+) {}
+
+export const AppDbLive = AppDb.layer.pipe(
+  Layer.provideMerge(SqliteMigrator.layer({ loader: fromFileSystem("migrations") })),
+  Layer.provide(SqliteClient.layer({ filename: "app.db" })),
+);
+```
+
+**How values are stored**
+
+| Schema                                      | In SQLite                                                                                                       |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `Schema.Boolean`                            | `INTEGER`, 0 or 1                                                                                               |
+| `Schema.Date`, `Schema.DateTimeUtcFromDate` | `INTEGER`, milliseconds since 1970; or, with `hasColumnType("TEXT")`, text exactly as `toISOString()` writes it |
+| structs, `Schema.Json`, arrays              | `TEXT`, JSON                                                                                                    |
+| `Schema.BigInt`                             | `INTEGER`; read without loss above 2^53                                                                         |
+| `Schema.NumberFromString`                   | `NUMERIC`, a floating-point number: SQLite has no exact decimals                                                |
+| `Schema.Uint8Array`                         | `BLOB`                                                                                                          |
+
+`Schema.BooleanFromBit`, `Schema.fromJsonString(…)` and the like work too. A stored value that is
+none of these (a boolean of 2, a date in another text form) is an error when it is read.
+
+SQLite does not enforce the types of columns. `validateReads: true` in the context's options checks
+all that is read by its schema; without it only schemas that change a value (such as dates) run, as
+in Postgres.
+
+**The order of insertion** is `rowid`. `isRowId()` maps it to a field that the database fills in:
+`db.notes.orderBy((n) => n.nr)`. It is not a column of its own: migrations leave it out, and it
+cannot be written. `VACUUM` may give the rows of a table without an `INTEGER PRIMARY KEY` other
+numbers, in the same order, so do not keep them elsewhere. A table declared
+`e.withoutRowId()` has none.
+
+**Migrations** are generated and run in the same way. A change that `ALTER TABLE` of SQLite cannot make is made by
+creating the table anew and copying the rows, in their order; triggers and indexes that the model
+does not know are lost, and a warning says so. If other tables refer to that table, dropping the
+old one would delete their rows while foreign keys are enforced, so the generated file refuses to
+run then: set `PRAGMA foreign_keys = OFF` before the migrator, and `ON` after it.
+
+**What is different from Postgres**
+
+- `forUpdate()` and `Sql.jsonContains` are errors. So are `Sql.like` with a pattern that depends on
+  the row, comparing whole JSON objects, arrays of bytes, and writing `NaN`.
+- `null` sorts first, not last. Text sorts by code point.
+- `toLowerCase`, `toUpperCase` and `Sql.ilike` know only the letters A to Z.
+- Division by zero, `Math.sqrt` of a negative number and `Number("x")` are `null`, not an error.
+- A `bigint` result beyond 64 bits is an error when it is read.
+- An `insert` of rows that leave out different columns with a default is several statements, in one
+  transaction, unless the model states the default with `hasDefaultSql`.
+- For `targetWhere` to match a partial index, strings need `Sql.literal`, as in Postgres.
+- `Sql.fn` names SQLite's functions. One that returns `"date"` has to return milliseconds.
+
 ## Writes
 
 Each write is one SQL statement, run when its Effect is. Rows that were read are plain values:
@@ -604,7 +698,7 @@ yield *
   columns it leaves out take their database default, or the value the model generates on insert
   (`Model.DateTimeInsert`). It takes `onConflictDoNothing`, `onConflictDoUpdate` and
   `returning` like `insert`.
-- **Large inserts** are split to stay under Postgres' parameter limit, inside one transaction.
+- **Large inserts** are split to stay under the database's parameter limit, inside one transaction.
 - **`onConflictDoNothing(target?, { targetWhere })`** and
   **`onConflictDoUpdate(target, values?, { targetWhere, where })`**; without `values`, the existing
   row takes every inserted value. `targetWhere` is the predicate of a partial unique index
@@ -789,10 +883,12 @@ The translation follows JavaScript, not SQL, wherever the two differ and it is p
 
 ## What is proven
 
-Run `vp test` (needs Postgres, see below). 364 tests:
+Run `vp test` (needs Postgres, see below). Most of the 404 tests run twice, on Postgres and on
+SQLite; `vp test --project sqlite` needs no server, and `bun --bun vp test --project sqlite` uses
+Bun's client instead of Node's:
 
 - **Differential** (`tests/differential.test.ts`): 140 expressions each run twice over the same 300
-  rows, in Postgres and as the original JavaScript function, and must agree. This is what backs
+  rows, in the database and as the original JavaScript function, and must agree. This is what backs
   the semantics section.
 - **Behaviour** (`tests/query.test.ts`): relations, nested collections, grouping, joins, paging,
   subqueries, codecs, bigint precision through JSON, injection attempts, transactions, errors.
@@ -820,6 +916,9 @@ Run `vp test` (needs Postgres, see below). 364 tests:
 - **Locks, upserts, insertFrom** (`tests/lock.test.ts`, `tests/upsert.test.ts`,
   `tests/insert-from.test.ts`): pinned lock clauses, two concurrent `SKIP LOCKED` claims that
   never take the same job, partial unique indexes and conditional updates, `INSERT … SELECT`.
+- **SQLite** (`tests/sqlite/`): every kind of value stored, read back, nested and compared, the
+  characters that mean something to `GLOB` and `LIKE`, `rowid`, pinned SQL, and migrations run by
+  Effect's migrator, with tables made anew without losing rows, order or numbering.
 - **Compiler and types** (`tests/compiler.test.ts`, `tests/types.test.ts`).
 - **Model** (`tests/model.test.ts`, `tests/models.ts`): `Model.Class` entities configured with the
   builder; two generations of migrations generated from the model and run by `PgMigrator`; the
@@ -905,7 +1004,7 @@ Known gaps, roughly in the order they would matter:
   no command-line tool yet: `Migrations.add` is called from a script. Check constraints, views,
   enums and extensions are not generated.
 - **A `Model.Class` field must be in the select variant** to be a column, and fields that are
-  not plain columns for Postgres (`Model.JsonFromString`, the SQLite-oriented variants) need a
+  not plain columns (in Postgres, `Model.JsonFromString` and the SQLite-oriented variants) need a
   matching `hasColumnType`.
 
 - **Change tracking does not follow relations:** no cascading saves of object graphs, no
@@ -913,8 +1012,8 @@ Known gaps, roughly in the order they would matter:
   matched to their generated values by position in `RETURNING`.
 - `returning()` cannot follow a to-one relation, and an `executeUpdate` over a join that yields
   the same row twice applies one of the values, as in SQL.
-- **Postgres only**, tested on 17 with `@effect/sql-pg` 4.1. The SQL uses `json_agg`, `FILTER`,
-  `LATERAL` and `starts_with`.
+- **Postgres and SQLite only.** Postgres is tested on 17 with `@effect/sql-pg` 4.1; the SQL uses
+  `json_agg`, `FILTER`, `LATERAL` and `starts_with`. [SQLite](#sqlite) says what differs there.
 - **Where JavaScript is not followed:** `<`/`>` with null (SQL: no match; JS coerces null to 0),
   string ordering (database collation), `%` on float columns, division by zero (an error), and
   date parts from non-UTC getters (session time zone).
@@ -950,10 +1049,11 @@ Known gaps, roughly in the order they would matter:
 - **`groupBy` must be followed by `select`**; groups cannot be materialized as arrays.
 - **JSON paths read what is stored.** A schema that transforms values inside a JSON column (a
   date kept as a string) is not applied to a value selected by path. There is no `some`/`includes`
-  over a JSON array (`Sql.jsonContains(a.items, [{ sku }])` covers many uses), and an update
-  cannot set one key or build JSON from other columns.
+  over a JSON array (`Sql.jsonContains(a.items, [{ sku }])` covers many uses). An update can set
+  keys, but not single elements of an array, and no keys of an object that its schema transforms as
+  a whole (a `Schema.Class`, renamed keys).
 - **No streaming**, no compiled-query cache (translation is cheap, but it is done every time).
 - Without `strict`, an unsupported construct is a build warning plus an error when the lambda is
   used, because the plugin cannot tell a query lambda from a lookalike.
-- Built against Effect 4.1's SQL modules (the tests pass on 4.1.0 and 4.1.4) and checked with
+- Built against Effect 4.1's SQL modules (the tests pass on 4.1.0, 4.1.4 and 4.2.1) and checked with
   TypeScript 7 only.
