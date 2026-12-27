@@ -15,6 +15,8 @@
   was set back to the default by every `executeUpdate` and session save that did not name it. Only
   fields whose update variant has a schema of its own (`Model.DateTimeUpdate`) are refreshed.
 - **Fix:** the Bun plugin's output passes the type check of `Bun.build({ compile: { aot: true } })`.
+- **Setting keys of a JSON column:** `executeUpdate((a) => ({ settings: { ...a.settings, plan } }))`
+  changes only what it names, on both databases, and builds JSON from values of the row.
 - `forUpdate()` and `Sql.jsonContains` are `LinqError`s on SQLite.
 - **`validateReads: true`** in a context's options checks everything that is read by its schema.
   Schemas that change nothing (literals, structs in JSON) were, and are by default, not run.

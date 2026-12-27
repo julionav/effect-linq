@@ -198,6 +198,20 @@ export interface Dialect {
   readonly jsonLength: (value: Frag) => Frag;
   readonly jsonContains: (json: Frag, value: Frag | { readonly json: string }) => Frag;
   readonly jsonHasKey: (json: Frag, key: Frag) => Frag;
+  /** A value as JSON, for `jsonWith` and `jsonList`. NULL is the JSON `null`. */
+  readonly toJson: (value: ScalarSym) => Frag;
+  /** A constant as JSON, given as its text. */
+  readonly jsonConstant: (text: string) => Frag;
+  /**
+   * The object with some keys set and others removed. `base: undefined`: a new
+   * object. `certain: false`: what is no object, or missing, counts as `{}`.
+   */
+  readonly jsonWith: (
+    base: { readonly sql: Frag; readonly certain: boolean } | undefined,
+    set: ReadonlyArray<readonly [key: string, value: Frag]>,
+    removed: ReadonlyArray<string>,
+  ) => Frag;
+  readonly jsonList: (items: ReadonlyArray<Frag>) => Frag;
 
   // ----- `Sql.like`, `Sql.ilike`, `Sql.literal`
 

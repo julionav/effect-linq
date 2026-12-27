@@ -552,6 +552,24 @@ configured with `hasColumnType("jsonb")` (or `"json"`). Objects, arrays, numbers
 stored as such, and a string is stored as a JSON string, never parsed as JSON text. A path into a
 `Schema.Json` column is untyped, as for `Schema.Unknown`.
 
+An update sets single keys as JavaScript would, by spreading the value first. The rest stays as it
+is stored, and nothing is read into the application:
+
+```ts
+db.accounts
+  .where((a) => a.id === id)
+  .executeUpdate((a) => ({
+    settings: { ...a.settings, plan: "pro", owner: { ...a.settings.owner, name: a.name } },
+  }));
+// Postgres: settings || jsonb_build_object('plan', …, 'owner', …)
+// SQLite:   json_set(settings, '$."plan"', …, '$."owner"', …)
+```
+
+- The new values are constants, which are encoded by the schema of their key, or come from the row.
+  Objects and arrays can be built from both.
+- `undefined` removes the key. A value that is null, or no object, is spread as `{}`.
+- It works in `executeUpdate` and `onConflictDoUpdate`, not in `select`.
+
 ## SQLite
 
 The same models, queries, writes and sessions run on SQLite 3.42 or later, through
@@ -1031,8 +1049,9 @@ Known gaps, roughly in the order they would matter:
 - **`groupBy` must be followed by `select`**; groups cannot be materialized as arrays.
 - **JSON paths read what is stored.** A schema that transforms values inside a JSON column (a
   date kept as a string) is not applied to a value selected by path. There is no `some`/`includes`
-  over a JSON array (`Sql.jsonContains(a.items, [{ sku }])` covers many uses), and an update
-  cannot set one key or build JSON from other columns.
+  over a JSON array (`Sql.jsonContains(a.items, [{ sku }])` covers many uses). An update can set
+  keys, but not single elements of an array, and no keys of an object that its schema transforms as
+  a whole (a `Schema.Class`, renamed keys).
 - **No streaming**, no compiled-query cache (translation is cheap, but it is done every time).
 - Without `strict`, an unsupported construct is a build warning plus an error when the lambda is
   used, because the plugin cannot tell a query lambda from a lookalike.

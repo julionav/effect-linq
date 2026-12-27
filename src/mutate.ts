@@ -123,9 +123,12 @@ const assignments = (
       if (sym.value === undefined) continue;
       out.push({ col, sql: bind(t.dialect, col, sym.value), constant: true });
     } else {
+      const built = col.wire === "json" && t.isBuilt(sym);
       out.push({
         col,
-        sql: t.dialect.assigned(t.scalar(sym, t.member(target, key)), col),
+        sql: built
+          ? t.jsonOf(sym, [(col.schema as any).ast])
+          : t.dialect.assigned(t.scalar(sym, t.member(target, key)), col),
         constant: false,
       });
     }

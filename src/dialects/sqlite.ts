@@ -735,6 +735,39 @@ export const sqlite: Dialect = {
     key,
     " END)",
   ],
+  // the functions take text for a string unless json() says that it is JSON
+  toJson: (value) => {
+    switch (value.type) {
+      case "boolean":
+        return ["json(CASE ", value.sql, " WHEN 1 THEN 'true' WHEN 0 THEN 'false' END)"];
+      case "json":
+      case "array":
+        return ["json(", value.sql, ")"];
+      default:
+        return value.sql;
+    }
+  },
+  jsonConstant: (text) => ["json(", new Param(text), ")"],
+  jsonWith: (base, set, removed) => {
+    if (base === undefined) {
+      return [
+        "json_object(",
+        join(
+          set.map(([key, value]) => [literal(key), ", ", value]),
+          ", ",
+        ),
+        ")",
+      ];
+    }
+    let json: Frag = base.certain
+      ? base.sql
+      : ["CASE json_type(", base.sql, ") WHEN 'object' THEN ", base.sql, " ELSE '{}' END"];
+    if (removed.length > 0)
+      json = ["json_remove(", json, removed.map((k) => `, ${pathOf(k)}`), ")"];
+    if (set.length === 0) return json;
+    return ["json_set(", json, set.map(([key, value]) => [", ", pathOf(key), ", ", value]), ")"];
+  },
+  jsonList: (items) => ["json_array(", join(items, ", "), ")"],
 
   like: (value, pattern, constant, caseSensitive) =>
     !caseSensitive

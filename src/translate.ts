@@ -5,7 +5,7 @@
  * involves constants is computed in JavaScript, so SQL is only produced for
  * the parts that depend on the database.
  */
-import { Result } from "effect";
+import { Result, Schema } from "effect";
 import type { Bound, DatePart, Dialect, Embedding, JsonStep } from "./dialect.ts";
 import { LinqError, fail } from "./errors.ts";
 import { type FilterScope, parameter, sameScope } from "./filters.ts";
@@ -182,6 +182,13 @@ interface ObjectSym {
   readonly props: ReadonlyMap<string, Sym>;
 }
 
+/** `{ ...row.settings, plan: "pro" }`: a JSON value, with other values for some of its keys. */
+interface PatchSym {
+  readonly k: "patch";
+  readonly base: ScalarSym;
+  readonly props: ReadonlyMap<string, Sym>;
+}
+
 interface TupleSym {
   readonly k: "tuple";
   readonly items: ReadonlyArray<Sym>;
@@ -221,6 +228,7 @@ export type Sym =
   | ScalarSym
   | EntitySym
   | ObjectSym
+  | PatchSym
   | TupleSym
   | ConstSym
   | CollSym
@@ -247,6 +255,8 @@ const describe = (sym: Sym): string => {
       return `a row of "${sym.table.name}"`;
     case "object":
       return "an object";
+    case "patch":
+      return "a JSON value spread into an object (which only a written JSON column can hold)";
     case "tuple":
       return "an array";
     case "const":
@@ -399,6 +409,56 @@ const withoutNull = (ast: any): any => {
   return rest.length === 1 ? withoutNull(rest[0]) : undefined;
 };
 
+/** Is a value of the schema an object, whatever it is? */
+const isObjectAst = (ast: any): boolean =>
+  ast?._tag === "Objects" || (ast?._tag === "Union" && ast.types.every(isObjectAst));
+
+const isUntyped = (ast: any): boolean =>
+  ast === undefined || ast._tag === "Unknown" || ast._tag === "Any" || isJsonSchema(ast);
+
+const alternatives = (ast: any): ReadonlyArray<any> =>
+  ast?._tag === "Union" ? ast.types.flatMap(alternatives) : [ast];
+
+/** The schemas a key can have, in any of the alternatives; `undefined` where none is known. */
+const keyAsts = (asts: ReadonlyArray<any>, key: string): ReadonlyArray<any> => {
+  const found: Array<any> = [];
+  for (const ast of asts.flatMap(alternatives)) {
+    if (isUntyped(ast)) return [undefined];
+    if (ast._tag !== "Objects") continue;
+    if (ast.encoding !== undefined) {
+      fail(
+        `"${key}" cannot be set by itself: the schema of the JSON object transforms the object ` +
+          "as a whole; write the whole value",
+      );
+    }
+    const property = ast.propertySignatures.find((p: any) => p.name === key);
+    const child = property?.type ?? ast.indexSignatures[0]?.type;
+    if (child !== undefined) found.push(child);
+  }
+  return found.length > 0
+    ? found
+    : fail(`"${key}" is not a property of the JSON value, according to its schema`);
+};
+
+/** The constant a symbol is, when nothing in it depends on the row. */
+const constantOf = (sym: Sym): { readonly value: unknown } | undefined => {
+  if (sym.k === "const") return sym.value instanceof Deferred ? undefined : sym;
+  if (sym.k === "tuple") {
+    const items = sym.items.map(constantOf);
+    return items.every((item) => item !== undefined)
+      ? { value: items.map((item) => item.value) }
+      : undefined;
+  }
+  if (sym.k !== "object") return undefined;
+  const value: Record<string, unknown> = {};
+  for (const [key, inner] of sym.props) {
+    const found = constantOf(inner);
+    if (found === undefined) return undefined;
+    value[key] = found.value;
+  }
+  return { value };
+};
+
 const typeOfValue = (value: unknown): JsType => {
   switch (typeof value) {
     case "string":
@@ -415,6 +475,22 @@ const typeOfValue = (value: unknown): JsType => {
       if (Array.isArray(value)) return "array";
       return "unknown";
   }
+};
+
+/** The JSON text of a constant, encoded by the first schema that accepts it. */
+const encodeJson = (value: unknown, asts: ReadonlyArray<any>): string => {
+  let cause: unknown;
+  for (const ast of asts) {
+    try {
+      const encoded = isUntyped(ast)
+        ? value
+        : (Schema.encodeUnknownSync(Schema.make(ast) as any) as any)(value);
+      return JSON.stringify(encoded) ?? "null";
+    } catch (error) {
+      cause ??= error;
+    }
+  }
+  return fail(`a value written into JSON does not match its schema: ${String(cause)}`);
 };
 
 /** JSON.stringify of parameters, which may be bigints. */
@@ -1016,6 +1092,8 @@ export class Translator {
    */
   plan(sym: Sym, columns: Array<Frag>, nested?: Embedding): Reader {
     switch (sym.k) {
+      case "patch":
+        return fail(`${describe(sym)} cannot be selected; select the value and its new keys`);
       case "const": {
         const value = sym.value;
         return () => value;
@@ -1297,6 +1375,7 @@ export class Translator {
       }
       case "o": {
         const props = new Map<string, Sym>();
+        let base: ScalarSym | undefined;
         for (const [key, valueNode] of node.p) {
           const value = this.eval(valueNode, env);
           if (key !== "...") {
@@ -1321,10 +1400,25 @@ export class Translator {
                 }
               }
               break;
+            case "patch":
+            case "scalar":
+              if (value.k === "patch" || jsonAstOf(value) !== undefined) {
+                if (value.k === "scalar" && withoutNull(jsonAstOf(value))?._tag === "Arrays") {
+                  fail("a JSON array cannot be spread into an object");
+                }
+                if (base !== undefined || props.size > 0) {
+                  fail("a JSON value has to be spread before everything else in the object");
+                }
+                base = value.k === "patch" ? value.base : value;
+                if (value.k === "patch") for (const [n, inner] of value.props) props.set(n, inner);
+                break;
+              }
+            // falls through
             default:
               fail(`${describe(value)} cannot be spread into an object`);
           }
         }
+        if (base !== undefined) return { k: "patch", base, props };
         // made of plain values only, it is a plain value, as JavaScript would build it
         let plain = true;
         for (const value of props.values()) if (value.k !== "const") plain = false;
@@ -1481,6 +1575,10 @@ export class Translator {
         return fail(`property "${name}" does not exist on a group`);
       case "lambda":
         return fail("a function has no translatable properties");
+      case "patch": {
+        const given = sym.props.get(name);
+        return given ?? this.member(sym.base, name);
+      }
     }
   }
 
@@ -1554,6 +1652,65 @@ export class Translator {
           jsonText: this.dialect.jsonPresence(step),
           jsonStep: step,
         };
+    }
+  }
+
+  /** Is it a value made up in the lambda, which only `jsonOf` can write? */
+  isBuilt(sym: Sym): boolean {
+    return sym.k === "patch" || sym.k === "object" || sym.k === "tuple";
+  }
+
+  /**
+   * A value written into JSON whose schema is one of `asts`: objects and
+   * arrays are built in the database, constants are encoded by the schema.
+   */
+  jsonOf(sym: Sym, asts: ReadonlyArray<any>): Frag {
+    const known = constantOf(sym);
+    if (known !== undefined) return this.dialect.jsonConstant(encodeJson(known.value, asts));
+    switch (sym.k) {
+      case "patch":
+      case "object": {
+        const set: Array<readonly [string, Frag]> = [];
+        const removed: Array<string> = [];
+        for (const [key, value] of sym.props) {
+          // JSON has no undefined: the key is left out
+          if (value.k === "const" && value.value === undefined) removed.push(key);
+          else set.push([key, this.jsonOf(value, keyAsts(asts, key))]);
+        }
+        if (sym.k === "object") return this.dialect.jsonWith(undefined, set, []);
+        const { base } = sym;
+        const certain = !base.nullable && isObjectAst(jsonAstOf(base));
+        return this.dialect.jsonWith({ sql: base.sql, certain }, set, removed);
+      }
+      case "tuple": {
+        const lists = asts.flatMap(alternatives);
+        return this.dialect.jsonList(
+          sym.items.map((item, index) =>
+            this.jsonOf(
+              item,
+              lists.flatMap((ast) => {
+                if (isUntyped(ast)) return [undefined];
+                const element = ast._tag === "Arrays" ? (ast.elements[index] ?? ast.rest[0]) : null;
+                return element == null ? [] : [element];
+              }),
+            ),
+          ),
+        );
+      }
+      default: {
+        const value = this.scalar(sym);
+        switch (value.type) {
+          case "string":
+          case "number":
+          case "boolean":
+          case "json":
+          case "array":
+          case "unknown":
+            return this.dialect.toJson(value);
+          default:
+            return fail(`a ${value.type} cannot be put into JSON; make it a string or a number`);
+        }
+      }
     }
   }
 

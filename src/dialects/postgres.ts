@@ -338,6 +338,31 @@ export const postgres: Dialect = {
     ")",
   ],
   jsonHasKey: (json, key) => ["((", json, ")::jsonb ? ", key, ")"],
+  toJson: (value) => (value.type === "json" ? ["(", value.sql, ")::jsonb"] : value.sql),
+  jsonConstant: (text) => new Param(text, "jsonb"),
+  jsonWith: (base, set, removed) => {
+    const built: Frag = [
+      "jsonb_build_object(",
+      join(
+        set.map(([key, value]) => [literal(key), ", ", value]),
+        ", ",
+      ),
+      ")",
+    ];
+    if (base === undefined) return built;
+    const json: Frag = ["(", base.sql, ")::jsonb"];
+    const object: Frag = base.certain
+      ? json
+      : ["CASE jsonb_typeof(", json, ") WHEN 'object' THEN ", json, " ELSE '{}'::jsonb END"];
+    return [
+      "(",
+      object,
+      removed.map((key) => ` - ${literal(key)}`),
+      ...(set.length === 0 ? [] : [" || ", built]),
+      ")",
+    ];
+  },
+  jsonList: (items) => ["jsonb_build_array(", join(items, ", "), ")"],
 
   like: (value, pattern, _, caseSensitive) => [
     "(",

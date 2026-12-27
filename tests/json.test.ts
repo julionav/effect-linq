@@ -490,3 +490,145 @@ describe("containment and keys", () => {
     expect(() => accounts.where((a) => Sql.jsonHasKey(a.id, "x")).toSql()).toThrow(LinqError);
   });
 });
+
+describe("setting keys of a JSON value", () => {
+  // of the row's own, so that other tests see what they wrote
+  const set = <A>(
+    f: (db: Effect.Success<typeof context>) => Effect.Effect<A, any, never>,
+  ): Promise<{ settings: any; extra: any; legacy: any }> =>
+    use((db) =>
+      Effect.gen(function* () {
+        yield* db.accounts.where((a) => a.id === 9).executeDelete();
+        yield* db.accounts.insert({
+          id: 9,
+          settings: {
+            plan: "pro",
+            seats: 10,
+            active: true,
+            nick: "ada",
+            owner: { name: "it's", tags: ["a", 'b"c'] },
+            limits: null,
+            items: [{ sku: "a", qty: 2 }],
+          },
+          extra: null,
+          legacy: { code: "L9" },
+        });
+        yield* f(db);
+        const row = yield* db.accounts.where((a) => a.id === 9).first();
+        yield* db.accounts.where((a) => a.id === 9).executeDelete();
+        return row;
+      }),
+    );
+
+  test("a spread keeps what it does not name", async () => {
+    const plan = "it's";
+    const { settings } = await set((db) =>
+      db.accounts
+        .where((a) => a.id === 9)
+        .executeUpdate((a) => ({ settings: { ...a.settings, plan, active: false } })),
+    );
+    expect(settings).toEqual({
+      plan: "it's",
+      seats: 10,
+      active: false,
+      nick: "ada",
+      owner: { name: "it's", tags: ["a", 'b"c'] },
+      limits: null,
+      items: [{ sku: "a", qty: 2 }],
+    });
+  });
+
+  test("paths, values of the row, nulls and objects made in the statement", async () => {
+    const { settings, legacy } = await set((db) =>
+      db.accounts
+        .where((a) => a.id === 9)
+        .executeUpdate((a) => ({
+          settings: {
+            ...a.settings,
+            seats: a.settings.seats + a.id,
+            active: a.id > 100,
+            nick: undefined,
+            owner: { ...a.settings.owner, name: a.settings.plan },
+            limits: { max: a.id },
+            items: [
+              { sku: a.legacy.code, qty: a.id },
+              { sku: "x", qty: 1 },
+            ],
+          },
+          legacy: { ...a.legacy, code: `${a.legacy.code}!` },
+        })),
+    );
+    expect(settings).toEqual({
+      plan: "pro",
+      seats: 19,
+      active: false,
+      owner: { name: "pro", tags: ["a", 'b"c'] },
+      limits: { max: 9 },
+      items: [
+        { sku: "L9", qty: 9 },
+        { sku: "x", qty: 1 },
+      ],
+    });
+    expect(legacy).toEqual({ code: "L9!" });
+    const cleared = await set((db) =>
+      db.accounts
+        .where((a) => a.id === 9)
+        .executeUpdate((a) => ({ settings: { ...a.settings, limits: null } })),
+    );
+    expect(cleared.settings.limits).toBe(null);
+    expect(cleared.settings.plan).toBe("pro");
+  });
+
+  test("what is null is spread as nothing, as in JavaScript", async () => {
+    const { extra, settings } = await set((db) =>
+      db.accounts
+        .where((a) => a.id === 9)
+        .executeUpdate((a) => ({
+          extra: { ...a.extra, on: true, list: [1, a.id], nested: { deep: a.settings.plan } },
+          settings: { ...a.settings, limits: { ...a.settings.limits, max: 3 } },
+        })),
+    );
+    expect(extra).toEqual({ on: true, list: [1, 9], nested: { deep: "pro" } });
+    expect(settings.limits).toEqual({ max: 3 });
+  });
+
+  test("in an upsert, and over a join", async () => {
+    const { settings } = await set((db) =>
+      Effect.gen(function* () {
+        const row = yield* db.accounts.where((a) => a.id === 9).first();
+        yield* db.accounts
+          .insert({ ...row, settings: { ...row.settings, plan: "new", seats: 1 } })
+          .onConflictDoUpdate("id", (old, proposed) => ({
+            settings: { ...old.settings, plan: proposed.settings.plan },
+          }));
+        yield* db.accounts
+          .where((a) => a.id === 9)
+          .orderBy((a) => a.id)
+          .take(1)
+          .executeUpdate((a) => ({ settings: { ...a.settings, nick: a.settings.plan } }));
+      }),
+    );
+    expect(settings).toMatchObject({ plan: "new", seats: 10, nick: "new" });
+  });
+
+  test("what cannot be written is an error", () => {
+    const one = accounts.where((a) => a.id === 9);
+    const failing = (update: () => { returning: () => unknown }) =>
+      expect(() => (update().returning() as any).toSql());
+    failing(() =>
+      one.executeUpdate((a) => ({ settings: { ...a.settings, plan: 5 as never } })),
+    ).toThrow(/does not match its schema/);
+    failing(() =>
+      one.executeUpdate((a) => ({ settings: { ...a.settings, plann: a.id } as never })),
+    ).toThrow(/"plann" is not a property/);
+    failing(() =>
+      one.executeUpdate((a) => ({ settings: { seats: 1, ...(a.settings as object) } as never })),
+    ).toThrow(/has to be spread before/);
+    failing(() =>
+      one.executeUpdate((a) => ({ extra: { ...(a.settings.items as any), x: 1 } })),
+    ).toThrow(/array cannot be spread/);
+    expect(() => accounts.select((a) => ({ ...a.settings, plan: "x" })).toSql()).toThrow(
+      /cannot be selected/,
+    );
+  });
+});
